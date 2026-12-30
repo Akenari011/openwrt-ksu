@@ -42,7 +42,7 @@ var (
 	cpuBaselineOnce   sync.Once
 	reMacAddr         = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
 	reStationHead     = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
-	reIpNeigh         = regexp.MustCompile(`^([0-9.]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
+	reIpNeigh         = regexp.MustCompile(`^([0-9.]+)\s+(?:dev\s+(\S+)\s+)?lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
 	reDigitsOnly      = regexp.MustCompile(`^[0-9]+$`)
 	reXmlString       = regexp.MustCompile(`<string\s+name="([^"]+)"[^>]*>([^<]*)</string>`)
 	reXmlInt          = regexp.MustCompile(`<int\s+name="([^"]+)"\s+value="(-?\d+)"\s*/>`)
@@ -445,6 +445,59 @@ func readTetheringHostnames() map[string]string {
 	return hosts
 }
 
+func parseIpNeighOutput(out, iface, selfMac, selfIP string, ipByMac, reachableByMac map[string]string) {
+	for _, ln := range strings.Split(out, "\n") {
+		if m := reIpNeigh.FindStringSubmatch(strings.TrimSpace(ln)); m != nil {
+			ip := m[1]
+			dev := m[2]
+			mac := strings.ToLower(m[3])
+			state := strings.ToUpper(m[4])
+			if dev != "" && iface != "" && dev != iface {
+				continue
+			}
+			if !isUnicastPeerMac(mac) || mac == selfMac || (selfIP != "" && ip == selfIP) {
+				continue
+			}
+			if state != "FAILED" && state != "INCOMPLETE" {
+				ipByMac[mac] = ip
+			}
+			if state == "REACHABLE" || state == "DELAY" {
+				reachableByMac[mac] = ip
+			}
+		}
+	}
+}
+
+func readTetheringDumpsysLeases(ipByMac, hostByMac map[string]string) {
+	rc, out, _ := runAndroidCmd(2*time.Second, "/system/bin/dumpsys", "tethering")
+	if rc != 0 || out == "" {
+		return
+	}
+	reMac := regexp.MustCompile(`(?i)\b((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\b`)
+	reIP := regexp.MustCompile(`\b((?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})\b`)
+	reHost := regexp.MustCompile(`(?i)(?:hostname|hostName|host)\s*[=:]\s*"?([A-Za-z0-9._-]{1,63})"?`)
+	for _, ln := range strings.Split(out, "\n") {
+		mm := reMac.FindStringSubmatch(ln)
+		if mm == nil {
+			continue
+		}
+		mac := strings.ToLower(mm[1])
+		if !isUnicastPeerMac(mac) {
+			continue
+		}
+		if ipByMac[mac] == "" {
+			if mi := reIP.FindStringSubmatch(ln); mi != nil {
+				ipByMac[mac] = mi[1]
+			}
+		}
+		if hostByMac[mac] == "" {
+			if mh := reHost.FindStringSubmatch(ln); mh != nil && mh[1] != "null" && mh[1] != "none" && mh[1] != "*" {
+				hostByMac[mac] = mh[1]
+			}
+		}
+	}
+}
+
 func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]any) {
 	if iface == "" {
 		return []map[string]any{}, []map[string]any{}
@@ -459,25 +512,30 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	// 1. Read ARP / neighbor table for MAC -> IP enrichment (separate REACHABLE vs all non-failed).
 	ipByMac := map[string]string{}
 	reachableByMac := map[string]string{}
-	rc, nOut, _ := runAndroidCmd(2*time.Second, "/system/bin/ip", "-4", "neigh", "show", "dev", iface)
-	if rc == 0 {
-		for _, ln := range strings.Split(nOut, "\n") {
-			if m := reIpNeigh.FindStringSubmatch(strings.TrimSpace(ln)); m != nil {
-				ip := m[1]
-				mac := strings.ToLower(m[3])
-				state := strings.ToUpper(m[4])
-				if !isUnicastPeerMac(mac) || mac == selfMac || (selfIP != "" && ip == selfIP) {
-					continue
-				}
-				if state != "FAILED" && state != "INCOMPLETE" {
-					ipByMac[mac] = ip
-				}
-				if state == "REACHABLE" || state == "DELAY" {
-					reachableByMac[mac] = ip
-				}
+	if rc, nOut, _ := runAndroidCmd(2*time.Second, "/system/bin/ip", "-4", "neigh", "show", "dev", iface); rc == 0 {
+		parseIpNeighOutput(nOut, iface, selfMac, selfIP, ipByMac, reachableByMac)
+	}
+	// Fallback 1b: /proc/net/arp (zero subprocess cost, works even if iproute2 output varies)
+	if rawARP, err := os.ReadFile("/proc/net/arp"); err == nil {
+		for idx, ln := range strings.Split(string(rawARP), "\n") {
+			if idx == 0 {
+				continue
+			}
+			f := strings.Fields(ln)
+			if len(f) < 6 || f[5] != iface {
+				continue
+			}
+			ip, flags, mac := f[0], f[2], strings.ToLower(f[3])
+			if flags == "0x0" || !isUnicastPeerMac(mac) || mac == selfMac || (selfIP != "" && ip == selfIP) {
+				continue
+			}
+			if ipByMac[mac] == "" {
+				ipByMac[mac] = ip
 			}
 		}
 	}
+	// Fallback 1c: Android Tethering DhcpServer leases in `dumpsys tethering` (also supplies hostnames)
+	readTetheringDumpsysLeases(ipByMac, hostByMac)
 
 	// 2. Read `iw dev <iface> station dump` as the authoritative list of currently associated clients.
 	stations := []map[string]any{}
@@ -493,7 +551,7 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 			mac, _ := cur["mac"].(string)
 			if isUnicastPeerMac(mac) && mac != selfMac && !seen[mac] {
 				seen[mac] = true
-				if ip, ok := ipByMac[mac]; ok {
+				if ip, ok := ipByMac[mac]; ok && ip != "" && ip != "0.0.0.0" {
 					cur["ip"] = ip
 				}
 				if h, ok := hostByMac[mac]; ok && h != "" {
@@ -501,12 +559,14 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 					cur["hostname"] = h
 				}
 				stations = append(stations, cur)
-				leases = append(leases, map[string]any{
-					"expires": time.Now().Unix() + 3600,
-					"mac":     mac,
-					"ip":      nonEmpty(jsonStr(cur["ip"]), "0.0.0.0"),
-					"host":    cur["host"],
-				})
+				if ip := jsonStr(cur["ip"]); ip != "" && ip != "0.0.0.0" {
+					leases = append(leases, map[string]any{
+						"expires": time.Now().Unix() + 3600,
+						"mac":     mac,
+						"ip":      ip,
+						"host":    cur["host"],
+					})
+				}
 			}
 		}
 		for _, ln := range strings.Split(sOut, "\n") {
@@ -1027,18 +1087,13 @@ func (b *BridgeServer) tickHotspotIdle() {
 	}
 }
 
-// ---------- SMS (Android user_de mmssms.db + native QMI WMS 0x05 send + content delete) ----------
+// ---------- SMS (Android mmssms.db + native QMI WMS 0x05 send + content delete) ----------
 
 func resolveSmsDBPath() string {
-	for _, p := range []string{
-		"/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
+	return pickBestAndroidDB([]string{
 		"/data/data/com.android.providers.telephony/databases/mmssms.db",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	return "/data/user_de/0/com.android.providers.telephony/databases/mmssms.db"
+		"/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
+	}, "/data/data/com.android.providers.telephony/databases/mmssms.db")
 }
 
 func formatIsoTS(sec int64) string {
@@ -1095,7 +1150,7 @@ func smsRowToDict(r map[string]any, slot int) map[string]any {
 	}
 }
 
-func (b *BridgeServer) slotSubIDFilter(slot int) string {
+func (b *BridgeServer) slotSubIDs(slot int) []string {
 	_, simInfo := readSimInfoFromDB(b.baseDir)
 	var ids []string
 	for subID, info := range simInfo {
@@ -1103,8 +1158,16 @@ func (b *BridgeServer) slotSubIDFilter(slot int) string {
 			ids = append(ids, strconv.Itoa(subID))
 		}
 	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (b *BridgeServer) slotSubIDFilter(slot int) string {
+	ids := b.slotSubIDs(slot)
 	if len(ids) > 0 {
-		sort.Strings(ids)
+		if slot == 0 {
+			return fmt.Sprintf("(sub_id IN (%s) OR sub_id IS NULL OR sub_id <= 0)", strings.Join(ids, ","))
+		}
 		return fmt.Sprintf("sub_id IN (%s)", strings.Join(ids, ","))
 	}
 	if slot == 0 {
@@ -1113,22 +1176,50 @@ func (b *BridgeServer) slotSubIDFilter(slot int) string {
 	return "1=0"
 }
 
+// resolveSmsWhereClause builds the SQL WHERE clause for a SIM slot and, when slot 0 has
+// 0 messages matching the current active sub_id (e.g. historical SMS after SIM swap or
+// eSIM switch), falls back to showing all non-slot-1 messages so inbox is never blank.
+func (b *BridgeServer) resolveSmsWhereClause(slot int, dbPath string, extraCond string) (where string, total, unread, maxID int, err error) {
+	where = b.slotSubIDFilter(slot)
+	runCount := func(w string) (int, int, int, error) {
+		cond := w
+		if extraCond != "" {
+			cond = fmt.Sprintf("(%s) AND (%s)", w, extraCond)
+		}
+		cntRows, qerr := runContainerSQLiteJSON(b.baseDir, dbPath,
+			fmt.Sprintf("SELECT COUNT(*) AS total, SUM(CASE WHEN type=1 AND read=0 THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(_id),0) AS max_id FROM sms WHERE %s;", cond))
+		if qerr != nil {
+			return 0, 0, 0, qerr
+		}
+		if len(cntRows) == 0 {
+			return 0, 0, 0, nil
+		}
+		return jsonInt(cntRows[0]["total"], 0), jsonInt(cntRows[0]["unread"], 0), jsonInt(cntRows[0]["max_id"], 0), nil
+	}
+	total, unread, maxID, err = runCount(where)
+	if err != nil {
+		return where, 0, 0, 0, err
+	}
+	if total == 0 && slot == 0 && where != "1=1" {
+		fallbackWhere := "1=1"
+		if slot1IDs := b.slotSubIDs(1); len(slot1IDs) > 0 {
+			fallbackWhere = fmt.Sprintf("(sub_id IS NULL OR sub_id NOT IN (%s))", strings.Join(slot1IDs, ","))
+		}
+		if ft, fu, fm, ferr := runCount(fallbackWhere); ferr == nil && ft > 0 {
+			return fallbackWhere, ft, fu, fm, nil
+		}
+	}
+	return where, total, unread, maxID, nil
+}
+
 func (b *BridgeServer) handleSmsList(slot, page int) map[string]any {
 	if page < 1 {
 		page = 1
 	}
 	dbPath := resolveSmsDBPath()
-	where := b.slotSubIDFilter(slot)
-	cntRows, err := runContainerSQLiteJSON(b.baseDir, dbPath,
-		fmt.Sprintf("SELECT COUNT(*) AS total, SUM(CASE WHEN type=1 AND read=0 THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(_id),0) AS max_id FROM sms WHERE %s;", where))
+	where, total, unread, maxID, err := b.resolveSmsWhereClause(slot, dbPath, "")
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
-	}
-	total, unread, maxID := 0, 0, 0
-	if len(cntRows) > 0 {
-		total = jsonInt(cntRows[0]["total"], 0)
-		unread = jsonInt(cntRows[0]["unread"], 0)
-		maxID = jsonInt(cntRows[0]["max_id"], 0)
 	}
 	pages := (total + smsPageSize - 1) / smsPageSize
 	if pages < 1 {
@@ -1174,24 +1265,16 @@ func (b *BridgeServer) handleSmsShow(slot, msgID int) map[string]any {
 
 func (b *BridgeServer) handleSmsSync(slot, afterID int) map[string]any {
 	dbPath := resolveSmsDBPath()
-	where := b.slotSubIDFilter(slot)
-	cntRows, err := runContainerSQLiteJSON(b.baseDir, dbPath,
-		fmt.Sprintf("SELECT COUNT(*) AS total, SUM(CASE WHEN type=1 AND read=0 THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(_id),0) AS max_id FROM sms WHERE %s AND type=1;", where))
+	where, total, unread, maxID, err := b.resolveSmsWhereClause(slot, dbPath, "type=1")
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
-	}
-	total, unread, maxID := 0, 0, 0
-	if len(cntRows) > 0 {
-		total = jsonInt(cntRows[0]["total"], 0)
-		unread = jsonInt(cntRows[0]["unread"], 0)
-		maxID = jsonInt(cntRows[0]["max_id"], 0)
 	}
 	// On very first sync (afterID==0), return only latest 20 messages so sms-forward doesn't flood historical SMS!
 	var q string
 	if afterID <= 0 {
-		q = fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM (SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE %s AND type=1 ORDER BY _id DESC LIMIT 20) ORDER BY _id ASC;", where)
+		q = fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM (SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE (%s) AND type=1 ORDER BY _id DESC LIMIT 20) ORDER BY _id ASC;", where)
 	} else {
-		q = fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE %s AND type=1 AND _id>%d ORDER BY _id ASC LIMIT 50;", where, afterID)
+		q = fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE (%s) AND type=1 AND _id>%d ORDER BY _id ASC LIMIT 50;", where, afterID)
 	}
 	rows, err := runContainerSQLiteJSON(b.baseDir, dbPath, q)
 	if err != nil {

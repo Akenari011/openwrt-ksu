@@ -19,6 +19,17 @@ echo "==> 1. Running Go vet/tests & cross-compiling ARM64 static bixi-owrtd..."
   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$MOD/bin/bixi-owrtd" .
 )
 
+echo "==> 1b. Syncing & verifying static ARM64 bixi-lpac (QMI-QRTR + HTTP-stdio)..."
+if [ ! -x "$ROOT/assets/bin/bixi-lpac" ]; then
+  "$ROOT/scripts/build_bixi_lpac.sh" "$ROOT/assets/bin/bixi-lpac"
+fi
+readelf -h "$ROOT/assets/bin/bixi-lpac" | grep -q "AArch64"
+if readelf -l "$ROOT/assets/bin/bixi-lpac" | grep -q "INTERP"; then
+  echo "ERROR: assets/bin/bixi-lpac must be statically linked!" >&2
+  exit 1
+fi
+install -Dm0755 "$ROOT/assets/bin/bixi-lpac" "$MOD/bin/bixi-lpac"
+
 echo "==> 2. Staging self-contained luci-app-mu300 + bixi-overlay (clean source-of-truth)..."
 rm -rf "$STAGE"
 mkdir -p "$STAGE/www" "$STAGE/usr/lib/lua/luci/i18n"

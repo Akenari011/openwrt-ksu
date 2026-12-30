@@ -15,9 +15,9 @@
 - **原生高通 `AF_QIPCRTR` QMI 全栈协议**（零 CGO、零外部依赖，与原厂 `qcrild` 共存不冲突）：
   - **5G-A / 载波聚合实时监测**：直读 QMI NAS `0x0024` / `0x004D` / `0x0031` / `0x00D2` / `0x0148` / `0x00AC` / `0x004F` / `0x0043`，完整展示 `5G-A SA/NSA`、`2CC/3CC NR-CA`、`LTE-CA`、PCC/SCC 各载波频段/ARFCN/精确带宽/PCI 与同频/异频邻区。
   - **双卡锁频段 & 锁小区**：支持网络模式（自动 / 仅 4G / 5G SA / 5G NSA）、EN-DC、LTE/NR 频段勾选锁定（持久化防 `qcrild` 覆盖 + 开机自动重放）、NR/LTE 小区锁定查看/手动输入（含 SCS 选择与 `EARFCN=0`）/邻区一键锁定与一键解锁。
-  - **双卡短信、SIM 卡与 APN 真管理**：QMI WMS (`0x05`) 3GPP GSM-7/UCS-2/UDH 多段直发短信 + `user_de` 数据库同步 + `content delete` 真删；QMI UIM (`0x0B`) 双卡 PIN/PUK/单卡断电上电；QMI DMS (`0x002E`) 不断热点软复位基带；真切换默认数据卡、数据漫游与 APN 增删改切。
+  - **双卡短信、SIM 卡、原生 eSIM (eUICC) 与 APN 真管理**：QMI WMS (`0x05`) 3GPP GSM-7/UCS-2/UDH 多段直发短信 + 真实 `mmssms.db` 智能选库 + `content delete` 真删；QMI UIM (`0x0B`) 双卡 PIN/PUK/单卡断电上电；静态 ARM64 `bixi-lpac`（`AF_QIPCRTR` `qmi_qrtr` + `http/stdio` + 内嵌 GSMA/中国/Entrust CA）支持实体/外置 eUICC 卡读卡、切卡、重命名、删除、激活码下载预览与通知处理；QMI DMS (`0x002E`) 不断热点软复位基带；真切换默认数据卡、数据漫游与 APN 增删改切。
 - **Android 真热点、流量、TTL、CPU 与多核网络加速**：
-  - 读取 `WifiConfigStoreSoftAp.xml` 真热点配置、下发 `cmd wifi start-softap`、支持 `iw station del` 真踢人与 Wi-Fi 连接码；
+  - 读取 `WifiConfigStoreSoftAp.xml` 真热点配置、下发 `cmd wifi start-softap`、真实解析客户端 IPv4/主机名、支持 `iw station del` 真踢人与 Wi-Fi 连接码；
   - 实时网速跟随当前默认出口（Wi-Fi / 蜂窝无缝切换），流量账本动态追踪活跃 `rmnet_dataN`，聚合读取电池功率避免双电芯翻倍；
   - IPv6 NDP 豁免型 TTL (`iptables`/`ip6tables mangle`)、TCP BBR/Cubic、`rmnet_data*`/`wlan*`/`swlan*` RPS/XPS 分流、动态 `nft flowtable` 探测、Surfing `mihomo`/`clash`/`sing-box` 巡检自动超大核（CPU6/7）绑定，以及 CPU 真实频率基线、核心开关持久化与真实温区监控。
 - **开箱即用 & 离线刷新**：内置验真版 Aurora 1.4.0 主题与简体中文语言包；升级刷包自动走 `--offline` 离线刷新；支持 SukiSU / KernelSU 模块页 `updateJson` 一键检测更新。
@@ -33,17 +33,18 @@
 4. 完成后直接访问 `http://127.0.0.1:8080`（开启热点后也可通过热点网关 `:8080` 访问；建议到「系统 → 管理权」设置 root 密码）。
 
 ### 方式二：已有安装免重启热更新
-保留已安装的软件包与全部配置，离线刷新宿主机二进制、内置 APK 与容器叠加层并自动重启守护进程：
+保留已安装的软件包与全部配置，离线刷新宿主机二进制（含 `bixi-owrtd` 与 `bixi-lpac`）、内置 APK 与容器叠加层并自动重启守护进程：
 
 ```sh
 B=/data/adb/bixi_openwrt M=/data/adb/modules/bixi_openwrt BB=/data/adb/ksu/bin/busybox; \
 "$B/bin/bixi-owrtd" exec -- /usr/bin/curl -fL --retry 3 -o /run/bixi-owrt/update.zip \
-  "https://github.com/Akenari011/openwrt-ksu/releases/latest/download/openwrt-ksu-v1.0.0-r7.zip" && \
+  "https://github.com/Akenari011/openwrt-ksu/releases/latest/download/openwrt-ksu-v1.0.0-r8.zip" && \
 ("$B/bin/bixi-owrtd" stop || true) && \
 "$BB" unzip -o "$B/run/update.zip" -d "$M" && \
-rm -f "$B/bin/bixi-owrtd" "$B/run/update.zip" && \
+rm -f "$B/bin/bixi-owrtd" "$B/bin/bixi-lpac" "$B/run/update.zip" && \
 cp -f "$M/bin/bixi-owrtd" "$B/bin/bixi-owrtd" && \
-chmod 0755 "$B/bin/bixi-owrtd" "$M/bin/bixi-owrtd" && \
+cp -f "$M/bin/bixi-lpac" "$B/bin/bixi-lpac" && \
+chmod 0755 "$B/bin/bixi-owrtd" "$M/bin/bixi-owrtd" "$B/bin/bixi-lpac" "$M/bin/bixi-lpac" && \
 cp -f "$M/assets/overlay.tar.gz" "$B/assets/overlay.tar.gz" && \
 rm -f "$B/assets/apks/"*.apk && cp -f "$M/assets/apks/"*.apk "$B/assets/apks/" && \
 "$B/bin/bixi-owrtd" bootstrap --offline
@@ -60,10 +61,10 @@ rm -f "$B/assets/apks/"*.apk && cp -f "$M/assets/apks/"*.apk "$B/assets/apks/" &
 
 ## 本地构建
 
-依赖：Go 1.24+、Python 3、Node.js（用于前端 JS 语法检查）。
+依赖：Go 1.24+、Python 3、Node.js（用于前端 JS 语法检查）；若需重编 `bixi-lpac` 另需 `aarch64-linux-gnu-gcc` 与 `cmake`。
 
 ```bash
-chmod +x build_module.sh
+chmod +x build_module.sh scripts/build_bixi_lpac.sh
 ./build_module.sh
 # 产物输出至 dist/openwrt-ksu-<version>.zip
 ```
@@ -73,6 +74,7 @@ chmod +x build_module.sh
 ## 来源与致谢
 
 - **[dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux)**（[`minikano-openwrt-feats`](https://github.com/dikeckaan/mu300-linux/tree/minikano-openwrt-feats) 分支）：本项目网页看板与核心管理界面（`luci-app-mu300`）直接衍生自此项目，由衷感谢原作者 **[dikeckaan](https://github.com/dikeckaan)** 以及维护者 **[kanoqwq (minikano)](https://github.com/kanoqwq/mu300-linux)** 与社区贡献者在 OpenWrt 5G 看板、蜂窝锁定、短信、流量与设备管理方面的长期投入与开源分享。
+- **[estkme-group/lpac](https://github.com/estkme-group/lpac)**：轻量级开源 C 语言 eUICC LPA 协议实现（v2.3.0）。
 - **[OpenWrt](https://openwrt.org/)**：轻量级路由器发行版与 LuCI 框架。
 - **[eamonxg/luci-theme-aurora](https://github.com/eamonxg/luci-theme-aurora)**：现代化 Aurora 主题与配置插件。
 - **[btsearch/bunnylock](https://github.com/btsearch/bunnylock)** & **[Fronsipswu/qcom-band-menu](https://github.com/Fronsipswu/qcom-band-menu)**：高通 Android `AF_QIPCRTR` QMI 锁频段、锁小区与 5G-A 基带状态协议参考。

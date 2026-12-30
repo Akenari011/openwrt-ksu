@@ -50,13 +50,22 @@ supervise() {
     PIDS="$PIDS $!"
 }
 
+sleep_ms() {
+    ms="$1"
+    if command -v usleep >/dev/null 2>&1; then
+        usleep "$((ms * 1000))" 2>/dev/null || sleep 1
+    else
+        sleep 1
+    fi
+}
+
 # 1. Start ubusd and wait for ubus socket.
 /sbin/ubusd -s /var/run/ubus/ubus.sock &
 PIDS="$PIDS $!"
 i=0
 while [ ! -S /var/run/ubus/ubus.sock ] && [ "$i" -lt 50 ]; do
     i=$((i + 1))
-    sleep 0.1
+    sleep_ms 100
 done
 if [ ! -S /var/run/ubus/ubus.sock ]; then
     echo 'bixi-container-init: ubusd socket did not appear' >&2
@@ -68,7 +77,7 @@ supervise rpcd /sbin/rpcd -s /var/run/ubus/ubus.sock -t 30
 if [ -x /usr/sbin/crond ]; then
     supervise crond /usr/sbin/crond -f -c /etc/crontabs -l 7
 fi
-sleep 0.3
+sleep_ms 300
 
 # 3. Start bixi-modemd (QMI/dmail/hotspot ubus bridge).
 if [ -x /usr/libexec/bixi-modemd ]; then
@@ -85,6 +94,17 @@ if [ -x /usr/libexec/unisoc-modem/traffic ]; then
 fi
 if [ -x /usr/libexec/unisoc-modem/sms-forward ]; then
     supervise sms-forward /usr/libexec/unisoc-modem/sms-forward run
+fi
+
+# Wait briefly (up to 1.5s) for core ubus objects to publish before serving WebUI requests,
+# avoiding transient "service unavailable" banners right after container restart.
+if [ -x /bin/ubus ]; then
+    j=0
+    while [ "$j" -lt 15 ]; do
+        /bin/ubus list unisoc.traffic >/dev/null 2>&1 && /bin/ubus list mu300dash >/dev/null 2>&1 && break
+        j=$((j + 1))
+        sleep_ms 100
+    done
 fi
 
 # 5. Run uhttpd in foreground on 127.0.0.1:<port> plus verified hotspot LAN IP when enabled.

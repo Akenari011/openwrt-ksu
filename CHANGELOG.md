@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.0.0-r8
+- **Android 原生 eSIM (eUICC) 全功能真实现（读卡 / 切卡 / 启停 / 重命名 / 删除 / 激活码下载 / 通知处理）**：
+  - 基于上游 `estkme-group/lpac v2.3.0` 静态交叉编译零外部动态库依赖的 ARM64 `bixi-lpac`（内置零依赖 `AF_QIPCRTR` QMI UIM `qmi_qrtr` APDU 驱动与 `http/stdio` 驱动，新增可复现构建脚本 `scripts/build_bixi_lpac.sh`）。
+  - 在 `bixi-owrtd` 中新增 [`android_euicc.go`](cmd/bixi-owrtd/android_euicc.go) 异步任务机与 SM-DP+ HTTPS 执行器：通过 `//go:embed` 内嵌 GSMA / 中国运营商 / Entrust 三份根证书（并兼容 Android 14–17 `/apex/com.android.conscrypt/cacerts` 系统 CA），采用 `detectAndroidDNS()` 自定义解析器彻底解决 Android 无 `/etc/resolv.conf` 域名解析难题，内置防 SSRF 公网 IP 校验、交互式下载预览确认（精准单字节 `y`/`n` 通信）、多 AID 自动探测（含 ESTK.me SE0/SE1 与 9eSIM/5ber 兼容 AID）及切卡后 Modem SIM REFRESH 退避回读。
+- **彻底修复短信收件箱空白**：
+  - 新增 `pickBestAndroidDB` 按数据库 + WAL 总大小自动选择真实库，优先 `/data/data/com.android.providers.telephony/databases/mmssms.db`，解决 HyperOS 4 下 `/data/user_de/0/.../mmssms.db` 4 KB 空占位文件覆盖 2 MB 真短信库导致短信页空白的问题；同时为历史换卡/无 `sub_id` 短信增加安全回退并添加 SQLite 2s busy timeout。
+- **彻底修复流量管理页统计失效与快捷控制「数据连接」变灰**：
+  - 修复 HyperOS 双卡下读取 `settings get global mobile_data` 残留旧值 `0` 反向覆盖 per-sub `mobile_data<subID>` 开关、并将已连接的 `rmnet_data3` 误抹杀为 `iface: null / data_enabled: false / data_state: disabled` 的问题；当 `dumpsys connectivity` 实证存在活跃 `CELLULAR + INTERNET` 网卡时以真实连网状态为准，同时防止仅 VoLTE IMS 在线时误回退；`traffic` 守护进程同步增加 `default_iface` 兜底。
+- **修复热点客户端与 DHCP 租约 IP 显示为 `0.0.0.0`**：
+  - 修复 `reIpNeigh` 正则强制匹配 `dev <iface>` 而 `ip -4 neigh show dev wlan2` 输出不含 `dev` 列导致全部客户端 IPv4 匹配失败的问题；补充 `/proc/net/arp` 与 `dumpsys tethering` 租约主机名/IP 兜底，并禁止写入无效 `0.0.0.0` 假租约。
+- **修复容器启动瞬间竞态**：
+  - 将 `bixi-container-init` 中 OpenWrt BusyBox 不支持的小数 `sleep 0.1`/`0.3` 替换为 `usleep`，并在启动 `uhttpd` 前等待 `unisoc.traffic` / `mu300dash` 核心 `ubus` 对象注册就绪（最多 1.5s），彻底消除重启瞬间打开页面偶发「流量统计服务暂不可用」。
+
 ## v1.0.0-r7
 - **全量真实现高通 QMI 扩展协议栈（WMS / UIM / DMS / NAS）**：
   - **短信真收发与真删**：新增原生 `AF_QIPCRTR` QMI WMS (`0x05`) 3GPP SMS-SUBMIT PDU 编码器（支持 GSM-7、UCS-2 中文与 8-bit UDH 多段长短信分片），实现双卡独立真发短信并同步写入系统发件箱；修复 Android 14–17 `/data/user_de/0/.../mmssms.db` 路径探测，接入 `content delete` 真删宿主机短信；修复短信转发代理 Fake-IP (`198.18.0.0/15`) 拦截误杀。

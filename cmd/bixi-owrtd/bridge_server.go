@@ -452,9 +452,19 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 	case "usb_role_set":
 		return b.handleUsbRoleSet(req["role"])
 
-	// eUICC (graceful status on stock HyperOS where qcrild owns QMI UIM)
-	case "euicc_status", "euicc_scan", "euicc_job_start", "euicc_job_status", "euicc_job_current", "euicc_job_answer", "euicc_job_cancel":
-		return map[string]any{"ok": 0, "error": "lpac_missing", "detail": "原厂 HyperOS 下 eSIM 请使用系统设置或外置 eSIM 工具管理"}
+	// Native eUICC (QMI-QRTR APDU via static bixi-lpac + Go embedded-CA HTTP-stdio executor)
+	case "euicc_status", "euicc_scan":
+		return b.handleEuiccScanDirect(req)
+	case "euicc_job_start":
+		return b.handleEuiccJobStart(req)
+	case "euicc_job_status":
+		return b.handleEuiccJobStatus(jsonStr(req["job"]))
+	case "euicc_job_current":
+		return b.handleEuiccJobCurrent()
+	case "euicc_job_answer":
+		return b.handleEuiccJobAnswer(req)
+	case "euicc_job_cancel":
+		return b.handleEuiccJobCancel(jsonStr(req["job"]))
 	}
 
 	return map[string]any{"ok": false, "error": "unsupported action: " + action}

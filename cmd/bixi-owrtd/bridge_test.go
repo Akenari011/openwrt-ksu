@@ -6,11 +6,13 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const realMixFlip2RegistrySample = `
@@ -628,13 +630,270 @@ func TestParseSoftApXML(t *testing.T) {
 	}
 }
 
+func TestPickBestAndroidDBPrefersPopulatedOverEmptyDE(t *testing.T) {
+	dir := t.TempDir()
+	deDB := filepath.Join(dir, "de_mmssms.db")
+	ceDB := filepath.Join(dir, "ce_mmssms.db")
+	if err := os.WriteFile(deDB, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ceDB, make([]byte, 65536), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ceDB+"-wal", make([]byte, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := pickBestAndroidDB([]string{deDB, ceDB}, deDB)
+	if got != ceDB {
+		t.Fatalf("expected populated CE db %s, got %s", ceDB, got)
+	}
+	// Missing files fall back cleanly
+	fb := filepath.Join(dir, "missing.db")
+	if got2 := pickBestAndroidDB([]string{filepath.Join(dir, "a.db")}, fb); got2 != fb {
+		t.Fatalf("expected fallback %s, got %s", fb, got2)
+	}
+}
+
+func TestParseConnectivityRoutesCellularAndIMSOnly(t *testing.T) {
+	// Case 1: Active 5G-A cellular rmnet_data3 where net.Interfaces() missed IP, but LinkAddresses has it.
+	dumpCell := `
+Active default network: 110
+NetworkAgentInfos:
+  NetworkAgentInfo{network{109} ni{MOBILE_IMS CONNECTED} lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 2408:8000::1/64 ]}} nc{[ Transports: CELLULAR Capabilities: IMS&NOT_METERED ]}}
+  NetworkAgentInfo{network{110} ni{MOBILE[NR_SA] CONNECTED extra: 3gnet} lp{{InterfaceName: rmnet_data3 LinkAddresses: [ 10.66.77.88/30, 2408:8450:1:2::9/64 ]}} nc{[ Transports: CELLULAR Capabilities: INTERNET&NOT_RESTRICTED&VALIDATED ]}}
+NetworkRequests:
+`
+	cell, ip4, ip6, apn, defIf := parseConnectivityRoutes(dumpCell, []rmnetInfo{
+		{Name: "rmnet_data1", Up: true, IPv6: "2408:8000::1"},
+		{Name: "rmnet_data3", Up: true},
+	})
+	if cell != "rmnet_data3" || defIf != "rmnet_data3" || ip4 != "10.66.77.88" || ip6 != "2408:8450:1:2::9" || apn != "3gnet" {
+		t.Fatalf("unexpected cellular parse: cell=%q def=%q ip4=%q ip6=%q apn=%q", cell, defIf, ip4, ip6, apn)
+	}
+
+	// Case 2: Mobile data OFF, Wi-Fi OFF, only VoLTE IMS rmnet_data1 online -> must NOT falsely pick IMS.
+	dumpIMSOnly := `
+Active default network: none
+NetworkAgentInfos:
+  NetworkAgentInfo{network{109} ni{MOBILE_IMS CONNECTED} lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 10.1.2.3/30, 2408:8000::1/64 ]}} nc{[ Transports: CELLULAR Capabilities: IMS&NOT_METERED ]}}
+NetworkRequests:
+`
+	cell2, _, _, _, defIf2 := parseConnectivityRoutes(dumpIMSOnly, []rmnetInfo{
+		{Name: "rmnet_data1", Up: true, IPv4: "10.1.2.3", IPv6: "2408:8000::1", RxBytes: 50000},
+	})
+	if cell2 != "" || defIf2 != "" {
+		t.Fatalf("IMS-only dump must not yield active cellular internet: cell=%q def=%q", cell2, defIf2)
+	}
+}
+
+func TestParseIpNeighWithoutDevField(t *testing.T) {
+	// Output format of `ip -4 neigh show dev wlan2` omits `dev wlan2`
+	outNoDev := `10.42.0.155 lladdr 02:aa:bb:cc:dd:ee REACHABLE
+10.42.0.188 lladdr 02:bb:cc:dd:ee:ff STALE
+10.42.0.199 lladdr 02:cc:dd:ee:ff:11 FAILED
+10.42.0.1 lladdr 02:11:22:33:44:55 REACHABLE
+`
+	ipByMac := map[string]string{}
+	reachByMac := map[string]string{}
+	parseIpNeighOutput(outNoDev, "wlan2", "02:11:22:33:44:55", "10.42.0.1", ipByMac, reachByMac)
+	if ipByMac["02:aa:bb:cc:dd:ee"] != "10.42.0.155" || reachByMac["02:aa:bb:cc:dd:ee"] != "10.42.0.155" {
+		t.Fatalf("failed to parse ip neigh without dev column: ip=%+v reach=%+v", ipByMac, reachByMac)
+	}
+	if ipByMac["02:bb:cc:dd:ee:ff"] != "10.42.0.188" {
+		t.Fatalf("missing STALE peer IP: %+v", ipByMac)
+	}
+	if _, exists := ipByMac["02:cc:dd:ee:ff:11"]; exists {
+		t.Fatalf("FAILED neighbor should be ignored: %+v", ipByMac)
+	}
+	if _, exists := ipByMac["02:11:22:33:44:55"]; exists {
+		t.Fatalf("self MAC/IP should be ignored: %+v", ipByMac)
+	}
+}
+
+func TestEuiccValidationAndHTTPGuard(t *testing.T) {
+	// Embedded CA bundle loads cleanly
+	if pool := loadEuiccCertPool(); pool == nil {
+		t.Fatal("expected non-nil embedded eUICC cert pool")
+	}
+	// Activation code checks
+	if _, err := validateEuiccActivation("LPA:1$smdp.example.com$MATCHING-ID"); err != nil {
+		t.Fatalf("valid activation rejected: %v", err)
+	}
+	if _, err := validateEuiccActivation("http://bad"); err == nil || err.Code != "activation_invalid" {
+		t.Fatalf("expected activation_invalid, got %v", err)
+	}
+	// Public IP SSRF checks
+	for _, bad := range []string{"127.0.0.1", "10.0.0.1", "192.168.1.1", "100.64.1.2", "169.254.1.1", "198.18.0.1", "::1", "fc00::1"} {
+		if isGlobalPublicIP(net.ParseIP(bad)) {
+			t.Fatalf("expected non-public IP %s to be rejected", bad)
+		}
+	}
+	for _, good := range []string{"8.8.8.8", "1.1.1.1", "223.5.5.5", "2606:4700:4700::1111"} {
+		if !isGlobalPublicIP(net.ParseIP(good)) {
+			t.Fatalf("expected public IP %s to be accepted", good)
+		}
+	}
+	// HTTP request validator checks
+	if _, _, _, err := validateEuiccHTTPRequest(map[string]any{"url": "http://smdp.example.com/gsma"}); err == nil || err.Code != "server_address" {
+		t.Fatalf("expected server_address for plain HTTP, got %v", err)
+	}
+	if _, _, _, err := validateEuiccHTTPRequest(map[string]any{"url": "https://smdp.example.com:8443/gsma"}); err == nil || err.Code != "server_address" {
+		t.Fatalf("expected server_address for non-443 port, got %v", err)
+	}
+	if _, _, _, err := validateEuiccHTTPRequest(map[string]any{
+		"url":     "https://smdp.example.com/gsma/rsp2/es9plus/initiateAuthentication",
+		"tx":      "7B7D",
+		"headers": []any{"X-Forbidden: evil"},
+	}); err == nil || err.Code != "server_request" {
+		t.Fatalf("expected server_request for disallowed header, got %v", err)
+	}
+	if u, body, hdrs, err := validateEuiccHTTPRequest(map[string]any{
+		"url":     "https://smdp.example.com/gsma/rsp2/es9plus/initiateAuthentication",
+		"tx":      "7B7D",
+		"headers": []any{"Content-Type: application/json", "X-Admin-Protocol: gsma/rsp/v2.2.0"},
+	}); err != nil || u.Hostname() != "smdp.example.com" || string(body) != "{}" || hdrs.Get("X-Admin-Protocol") != "gsma/rsp/v2.2.0" {
+		t.Fatalf("valid HTTP request failed: err=%v u=%v body=%q hdrs=%v", err, u, string(body), hdrs)
+	}
+	// Job validation checks
+	validJob := strings.Repeat("a", 32)
+	validEID := "89049032001001234567890123456789"
+	if _, err := validateEuiccJobReq(map[string]any{
+		"job": validJob, "slot": "0", "op": "delete", "eid": validEID,
+		"iccid": "89860123456789012345", "confirm": "no",
+	}); err == nil || err.Code != "confirmation_required" {
+		t.Fatalf("expected confirmation_required, got %v", err)
+	}
+}
+
+func TestEuiccEndToEndMockLpacJobLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	mockBin := filepath.Join(tmp, "bixi-lpac")
+	previewByteFile := filepath.Join(tmp, "preview_byte.hex")
+	script := fmt.Sprintf(`#!/usr/bin/env bash
+set -eu
+cmd1="${1:-}"
+cmd2="${2:-}"
+if [ "$cmd1" = "driver" ] && [ "$cmd2" = "list" ]; then
+  echo '{"type":"driver","payload":{"LPAC_APDU":["qmi_qrtr","stdio"],"LPAC_HTTP":["stdio"]}}'
+  exit 0
+fi
+if [ "$cmd1" = "chip" ] && [ "$cmd2" = "info" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"89049032001001234567890123456789","EUICCInfo2":{"euiccFirmwareVer":"4.8.1","extCardResource":{"freeNonVolatileMemory":409600}}}}}'
+  exit 0
+fi
+if [ "$cmd1" = "profile" ] && [ "$cmd2" = "list" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"iccid":"89860123456789012345","profileState":"enabled","profileNickname":"Work","serviceProviderName":"MockTel","profileName":"5G Plan"}]}}'
+  exit 0
+fi
+if [ "$cmd1" = "notification" ] && [ "$cmd2" = "list" ]; then
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":[]}}'
+  exit 0
+fi
+if [ "$cmd1" = "profile" ] && [ "$cmd2" = "download" ]; then
+  echo '{"type":"progress","payload":{"message":"es8p_metadata_parse","data":{"iccid":"89860123456789012345","serviceProviderName":"MockTel","profileName":"New eSIM"}}}'
+  echo '{"type":"progress","payload":{"message":"preview","data":{"iccid":"89860123456789012345","profileName":"New eSIM"}}}'
+  b="$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+  printf '%%s' "$b" > %q
+  if [ "$b" != "79" ]; then
+    echo '{"type":"lpa","payload":{"code":-1,"message":"cancelled","data":""}}'
+    exit 1
+  fi
+  echo '{"type":"lpa","payload":{"code":0,"message":"success","data":{}}}'
+  exit 0
+fi
+echo '{"type":"lpa","payload":{"code":-1,"message":"unknown","data":""}}'
+exit 1
+`, previewByteFile)
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BIXI_LPAC_BIN", mockBin)
+
+	srv := &BridgeServer{baseDir: tmp}
+	// 1. Scan job with scan_se=true
+	jobScan := "11111111111111111111111111111111"
+	rStart := srv.handleEuiccJobStart(map[string]any{
+		"job": jobScan, "slot": "0", "op": "scan", "transport": "csim", "scan_se": true,
+	})
+	if jsonInt(rStart["ok"], 0) != 1 || jsonStr(rStart["slot"]) != "0" {
+		t.Fatalf("scan start failed: %+v", rStart)
+	}
+	// Different params on same job ID must be rejected
+	rChanged := srv.handleEuiccJobStart(map[string]any{
+		"job": jobScan, "slot": "1", "op": "scan", "transport": "csim", "scan_se": false,
+	})
+	if jsonStr(rChanged["error"]) != "request_changed" {
+		t.Fatalf("expected request_changed, got %+v", rChanged)
+	}
+	// Poll until done
+	var finalScan map[string]any
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		finalScan = srv.handleEuiccJobStatus(jobScan)
+		if jsonStr(finalScan["state"]) != "running" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if jsonStr(finalScan["state"]) != "done" || jsonStr(finalScan["slot"]) != "0" {
+		t.Fatalf("scan did not complete cleanly: %+v", finalScan)
+	}
+	resMap, _ := finalScan["result"].(map[string]any)
+	if jsonStr(resMap["eid"]) != "89049032001001234567890123456789" || jsonInt(resMap["ses"], 0) != 3 {
+		t.Fatalf("unexpected scan result: %+v", resMap)
+	}
+
+	// 2. Interactive download job with preview + answer(accept=true) -> single byte 'y' (0x79)
+	jobDL := "22222222222222222222222222222222"
+	rDL := srv.handleEuiccJobStart(map[string]any{
+		"job": jobDL, "slot": "0", "op": "download", "transport": "csim",
+		"eid": "89049032001001234567890123456789", "confirm": "yes",
+		"activation": "LPA:1$smdp.example.com$TOKEN123",
+	})
+	if jsonInt(rDL["ok"], 0) != 1 {
+		t.Fatalf("download start failed: %+v", rDL)
+	}
+	sawPreview := false
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st := srv.handleEuiccJobStatus(jobDL)
+		if prev, _ := st["preview"].(bool); prev {
+			sawPreview = true
+			ans := srv.handleEuiccJobAnswer(map[string]any{"job": jobDL, "accept": true})
+			if jsonInt(ans["ok"], 0) != 1 {
+				t.Fatalf("euicc_job_answer failed: %+v", ans)
+			}
+			break
+		}
+		if jsonStr(st["state"]) != "running" {
+			t.Fatalf("download exited before preview: %+v", st)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !sawPreview {
+		t.Fatal("download job never entered preview state")
+	}
+	var finalDL map[string]any
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		finalDL = srv.handleEuiccJobStatus(jobDL)
+		if jsonStr(finalDL["state"]) != "running" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if jsonStr(finalDL["state"]) != "done" {
+		t.Fatalf("download did not finish done: %+v", finalDL)
+	}
+	gotByte, err := os.ReadFile(previewByteFile)
+	if err != nil || string(gotByte) != "79" {
+		t.Fatalf("expected single byte 0x79 ('y') written to lpac stdin, got %q err=%v", string(gotByte), err)
+	}
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a
 	}
 	return b
 }
-
-
-
-

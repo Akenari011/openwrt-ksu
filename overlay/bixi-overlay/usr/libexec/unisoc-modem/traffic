@@ -72,11 +72,17 @@ function ledger(slot, BASE, RUN) {
         // Follow wan.json.{active_slot, iface} strictly for the active SIM; inactive SIM stays idle (no double count).
         if (IS_ANDROID_HOST) {
             let wan = read_wan_json();
-            if (wan && wan.data_enabled !== false && wan.data_state != 'disabled' &&
-                type(wan.iface) == 'string' && whole(wan.iface, /^[a-zA-Z0-9_.:-]{1,15}$/)) {
-                let act = (wan.active_slot == 0 || wan.active_slot == 1) ? int(wan.active_slot) : 0;
-                if (act == slot) return wan.iface;
-                return '';
+            if (wan) {
+                let dev = (type(wan.iface) == 'string' && whole(wan.iface, /^[a-zA-Z0-9_.:-]{1,15}$/)) ? wan.iface : '';
+                if (!dev && type(wan.default_iface) == 'string' && whole(wan.default_iface, /^rmnet_data[0-9]+$/))
+                    dev = wan.default_iface;
+                let active = (wan.data_enabled !== false && wan.data_state != 'disabled') ||
+                             (dev != '' && whole(dev, /^rmnet_data[0-9]+$/) && wan.default_iface === dev);
+                if (dev && active) {
+                    let act = (wan.active_slot == 0 || wan.active_slot == 1) ? int(wan.active_slot) : 0;
+                    if (act == slot) return dev;
+                    return '';
+                }
             }
             return '';
         }

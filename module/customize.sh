@@ -19,10 +19,14 @@ fi
 mkdir -p "$BASE/bin" "$BASE/assets/apks" "$BASE/state" "$BASE/run/hotspot" "$BASE/cache"
 chmod 0750 "$BASE" "$BASE/run" "$BASE/state"
 
-# Remove existing binary before copying to avoid ETXTBSY if an old instance lingered
-rm -f "$BASE/bin/bixi-owrtd" 2>/dev/null || true
+# Remove existing binaries before copying to avoid ETXTBSY if an old instance lingered
+rm -f "$BASE/bin/bixi-owrtd" "$BASE/bin/bixi-lpac" 2>/dev/null || true
 cp -f "$MODPATH/bin/bixi-owrtd" "$BASE/bin/bixi-owrtd"
 chmod 0755 "$BASE/bin/bixi-owrtd"
+if [ -f "$MODPATH/bin/bixi-lpac" ]; then
+    cp -f "$MODPATH/bin/bixi-lpac" "$BASE/bin/bixi-lpac"
+    chmod 0755 "$BASE/bin/bixi-lpac"
+fi
 
 cp -f "$MODPATH/assets/overlay.tar.gz" "$BASE/assets/overlay.tar.gz"
 chmod 0644 "$BASE/assets/overlay.tar.gz"
@@ -37,6 +41,7 @@ set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/bin/bixi-owrtd" 0 0 0755
+[ -f "$MODPATH/bin/bixi-lpac" ] && set_perm "$MODPATH/bin/bixi-lpac" 0 0 0755
 
 if [ -x "$BASE/rootfs/usr/libexec/bixi-container-init" ] && [ -d "$BASE/rootfs/www/luci-static/aurora" ]; then
     ui_print "- Existing OpenWrt rootfs detected; refreshing overlay offline in-place (configs preserved)..."

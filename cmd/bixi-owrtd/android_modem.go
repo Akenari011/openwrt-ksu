@@ -816,7 +816,40 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 				continue
 			}
 			rm, ok := byName[ifName]
-			if !ok || (rm.IPv4 == "" && rm.IPv6 == "") {
+			if !ok {
+				rm = rmnetInfo{Name: ifName, Up: isConnected}
+			}
+			// Fallback: extract IPv4/IPv6 from dumpsys LinkAddresses if net.Interfaces() missed them
+			if rm.IPv4 == "" || rm.IPv6 == "" {
+				if idxLA := strings.Index(blk, "LinkAddresses:"); idxLA >= 0 {
+					laSeg := blk[idxLA:]
+					if endLA := strings.IndexByte(laSeg, ']'); endLA > 0 {
+						laSeg = laSeg[:endLA+1]
+					} else if len(laSeg) > 256 {
+						laSeg = laSeg[:256]
+					}
+					for _, tok := range strings.FieldsFunc(laSeg, func(r rune) bool {
+						return r == ' ' || r == ',' || r == '[' || r == ']' || r == '\t' || r == '\n'
+					}) {
+						if !strings.Contains(tok, "/") {
+							continue
+						}
+						ipPart := strings.SplitN(tok, "/", 2)[0]
+						ip := net.ParseIP(ipPart)
+						if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+							continue
+						}
+						if ip4 := ip.To4(); ip4 != nil {
+							if rm.IPv4 == "" {
+								rm.IPv4 = ip4.String()
+							}
+						} else if ip.To16() != nil && rm.IPv6 == "" {
+							rm.IPv6 = ip.String()
+						}
+					}
+				}
+			}
+			if rm.IPv4 == "" && rm.IPv6 == "" && !(hasInternet && isConnected && !isDisconnected) {
 				continue
 			}
 			isImsOrAux := strings.Contains(blk, "Capabilities:") &&
@@ -866,6 +899,16 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 				defaultIface = bestCell.rm.Name
 			}
 			return bestCell.rm.Name, bestCell.rm.IPv4, bestCell.rm.IPv6, bestCell.apn, defaultIface
+		}
+		// If defaultIface is already a confirmed CELLULAR INTERNET rmnet_data* interface, use it directly.
+		if strings.HasPrefix(defaultIface, "rmnet_data") {
+			rm := byName[defaultIface]
+			return defaultIface, rm.IPv4, rm.IPv6, "", defaultIface
+		}
+		// dumpsys connectivity returned live NetworkAgentInfos and found NO active CELLULAR INTERNET agent
+		// (e.g. mobile data is off or only VoLTE IMS exists): do NOT mistakenly pick an idle IMS rmnet_data*.
+		if len(parts) > 1 {
+			return "", "", "", "", defaultIface
 		}
 	}
 
@@ -923,16 +966,38 @@ func detectActiveCellularWithDefault(rmnets []rmnetInfo) (cellIface, ipv4, ipv6,
 	return parseConnectivityRoutes(out, rmnets)
 }
 
-func telephonyDBPath() string {
-	for _, p := range []string{
-		"/data/user_de/0/com.android.providers.telephony/databases/telephony.db",
-		"/data/data/com.android.providers.telephony/databases/telephony.db",
-	} {
-		if _, err := os.Stat(p); err == nil {
-			return p
+// pickBestAndroidDB selects the real populated SQLite database among Android CE (/data/data)
+// and DE (/data/user_de/0) candidates by preferring the largest existing DB (+ WAL size).
+// HyperOS / Android 15-17 often leave a 4 KiB empty placeholder under user_de while storing
+// real SMS/telephony data under /data/data (or vice versa).
+func pickBestAndroidDB(candidates []string, fallback string) string {
+	bestPath := ""
+	var bestSize int64 = -1
+	for _, p := range candidates {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		sz := st.Size()
+		if wst, werr := os.Stat(p + "-wal"); werr == nil && !wst.IsDir() {
+			sz += wst.Size()
+		}
+		if bestPath == "" || sz > bestSize {
+			bestPath = p
+			bestSize = sz
 		}
 	}
-	return "/data/user_de/0/com.android.providers.telephony/databases/telephony.db"
+	if bestPath != "" {
+		return bestPath
+	}
+	return fallback
+}
+
+func telephonyDBPath() string {
+	return pickBestAndroidDB([]string{
+		"/data/user_de/0/com.android.providers.telephony/databases/telephony.db",
+		"/data/data/com.android.providers.telephony/databases/telephony.db",
+	}, "/data/user_de/0/com.android.providers.telephony/databases/telephony.db")
 }
 
 type simDBEntry struct {
@@ -1110,26 +1175,46 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		}
 	}
 
-	// Mobile data enabled setting (check per-sub setting first, then global mobile_data)
+	// Mobile data enabled setting: prefer per-sub mobile_data<subID> (HyperOS dual-SIM stores the
+	// authoritative toggle per subscription while legacy global `mobile_data` can stay stale at 0).
 	snap.DataEnabled = true
+	perSubSet := false
 	if subID := snap.Phones[snap.ActiveSlot].SubID; subID > 0 {
 		if rc2, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", fmt.Sprintf("mobile_data%d", subID)); rc2 == 0 {
 			if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
 				snap.DataEnabled = (v == "1")
+				perSubSet = true
 			}
 		}
 	}
-	if rc2, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data"); rc2 == 0 {
-		if v := strings.TrimSpace(mdOut); v == "0" {
-			snap.DataEnabled = false
-		} else if v == "1" {
-			snap.DataEnabled = true
+	if !perSubSet {
+		if rc2, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data"); rc2 == 0 {
+			if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
+				snap.DataEnabled = (v == "1")
+			}
 		}
 	}
 
 	rmnets := scanRmnetIfaces()
 	iface, ip4, ip6, apn, defIface := detectActiveCellularWithDefault(rmnets)
 	snap.DefaultIface = defIface
+	if iface == "" && strings.HasPrefix(defIface, "rmnet_data") {
+		iface = defIface
+		for _, r := range rmnets {
+			if r.Name == defIface {
+				ip4, ip6 = r.IPv4, r.IPv6
+				break
+			}
+		}
+	}
+	// Ground-truth override: parseConnectivityRoutes already excludes VoLTE IMS/XCAP/FOTA agents.
+	// If Android ConnectivityService reports a live CELLULAR INTERNET rmnet_data* interface or
+	// Telephony reports DataConnState==2 (CONNECTED) while radio is powered, mobile data IS enabled
+	// even if global settings `mobile_data` is stale.
+	if snap.RadioPowered && (iface != "" || strings.HasPrefix(defIface, "rmnet_data") || snap.Phones[snap.ActiveSlot].DataConnState == 2) {
+		snap.DataEnabled = true
+	}
+
 	if !snap.DataEnabled || !snap.RadioPowered {
 		// Never treat an idle VoLTE IMS rmnet interface as active internet data when mobile data or radio is off!
 		snap.DataIface = ""
@@ -1138,7 +1223,7 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 	} else {
 		snap.DataIface = iface
 		snap.DataAPN = apn
-		if iface != "" && (ip4 != "" || ip6 != "") {
+		if iface != "" && (ip4 != "" || ip6 != "" || defIface == iface) {
 			snap.DataState = "connected"
 		} else if snap.Phones[snap.ActiveSlot].DataConnState == 2 && iface != "" {
 			snap.DataState = "connected"
@@ -1972,12 +2057,20 @@ func (b *BridgeServer) handleSimPinOp(slot int, op, pin, newPin, puk string) map
 
 func (b *BridgeServer) handleDataSet(on bool) map[string]any {
 	arg := "disable"
+	val := "0"
 	if on {
 		arg = "enable"
+		val = "1"
 	}
 	rc, out, errStr := runAndroidCmd(10*time.Second, "/system/bin/svc", "data", arg)
 	if rc != 0 {
 		return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "svc data failed")}
+	}
+	// Keep settings keys consistent with svc data on HyperOS dual-SIM devices.
+	_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", "mobile_data", val)
+	snap := readAndroidModemSnap(b.baseDir, false)
+	if subID := snap.Phones[snap.ActiveSlot].SubID; subID > 0 {
+		_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", fmt.Sprintf("mobile_data%d", subID), val)
 	}
 	invalidateModemCache()
 	return map[string]any{"ok": true, "enabled": on}
@@ -3155,8 +3248,8 @@ func runContainerSQLiteJSON(baseDir, dbPath, query string) ([]map[string]any, er
 		return nil, fmt.Errorf("container sqlite3 missing")
 	}
 	libPath := filepath.Join(rootfs, "lib") + ":" + filepath.Join(rootfs, "usr", "lib")
-	// Use URI immutable/ro mode? On Android WAL mode, normal -readonly works cleanly without mutating DB.
-	rc, out, errStr := runAndroidCmd(5*time.Second, ld, "--library-path", libPath, sq, "-readonly", "-json", dbPath, query)
+	// Use -readonly with a 2s busy timeout so concurrent TelephonyProvider WAL writes never spuriously fail.
+	rc, out, errStr := runAndroidCmd(5*time.Second, ld, "--library-path", libPath, sq, "-readonly", "-cmd", ".timeout 2000", "-json", dbPath, query)
 	if rc != 0 {
 		return nil, fmt.Errorf("sqlite3 rc=%d: %s", rc, lastLine(errStr, "query failed"))
 	}

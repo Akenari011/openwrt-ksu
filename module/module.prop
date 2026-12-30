@@ -1,7 +1,7 @@
 id=bixi_openwrt
 name=OpenWrt KSU (5G-A Modem Dashboard)
-version=v1.0.0-r7
-versionCode=10007
+version=v1.0.0-r8
+versionCode=10008
 author=Akenari011
-description=Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + native AF_QIPCRTR 5G-A/QMI modem dashboard (zero-leak pivot_root/chroot, full SMS/APN/SIM-PIN/SoftAP/TTL/CPU/Cron).
+description=Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + native AF_QIPCRTR 5G-A/QMI modem dashboard (zero-leak pivot_root/chroot, native eSIM/eUICC, SMS/APN/SIM-PIN/SoftAP/TTL/CPU/Cron).
 updateJson=https://raw.githubusercontent.com/Akenari011/openwrt-ksu/main/update.json
