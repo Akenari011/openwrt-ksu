@@ -1,7 +1,7 @@
 id=bixi_openwrt
 name=OpenWrt KSU (5G-A Modem Dashboard)
-version=v1.0.0-r5
-versionCode=10005
+version=v1.0.0-r6
+versionCode=10006
 author=Akenari011
 description=Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + native AF_QIPCRTR 5G-A/QMI modem dashboard (zero-leak chroot, preserves hardware GREEN/Locked).
 updateJson=https://raw.githubusercontent.com/Akenari011/openwrt-ksu/main/update.json

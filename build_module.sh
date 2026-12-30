@@ -218,8 +218,8 @@ new_lc_html = """  <div id="mud-lockedcells"></div>
       <option value="nr">5G NR</option>
       <option value="lte">4G LTE</option>
     </select>
-    <input class="mud-btn" id="mud-cell-arfcn" type="number" inputmode="numeric" placeholder="频点 ARFCN/EARFCN" style="flex:1 1 130px;min-width:120px;text-align:left;padding:6px 8px" />
-    <input class="mud-btn" id="mud-cell-pci" type="number" inputmode="numeric" placeholder="PCI（NR可留空）" style="flex:1 1 110px;min-width:100px;text-align:left;padding:6px 8px" />
+    <input class="mud-btn" id="mud-cell-arfcn" type="number" inputmode="numeric" placeholder="频点 ARFCN" style="flex:1 1 120px;min-width:110px;text-align:left;padding:6px 8px" />
+    <input class="mud-btn" id="mud-cell-pci" type="number" inputmode="numeric" placeholder="PCI (NR可空)" style="flex:1 1 110px;min-width:100px;text-align:left;padding:6px 8px" />
     <button class="mud-btn" id="mud-cell-apply" style="flex:0 0 auto">锁定小区</button>
   </div>"""
 assert old_lc_html in ljtxt, "locks.js lockedcells placeholder mismatch"
@@ -234,7 +234,7 @@ old_reset_wire = """		this.Q('lock-reset').onclick = function() {
 		};"""
 new_reset_wire = """		this.Q('lock-reset').onclick = function() {
 			apply('reset', 'auto', '清除当前 SIM 全部锁定', {
-				btn: this, okText: '确认清除',
+				btn: this, noSfun: true, okText: '确认清除',
 				title: M.translate('清除 SIM %s 的全部锁定？').replace('%s', Number(M.selectedSlot()) + 1),
 				message: '恢复自动网络模式和全部支持频段、解除小区锁定并开启 EN-DC，仅清除当前卡的已保存锁定项。'
 			});
@@ -243,11 +243,11 @@ new_reset_wire = """		this.Q('lock-reset').onclick = function() {
 		/* 已锁定小区表的解锁按钮（委托） */
 		var lcBox = this.Q('lockedcells');
 		if (lcBox) lcBox.addEventListener('click', function(ev) {
-			var btn = ev.target;
-			if (!btn.getAttribute || !btn.getAttribute('data-unlock')) return;
+			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-unlock]') : ev.target;
+			if (!btn || !btn.getAttribute || !btn.getAttribute('data-unlock')) return;
 			var rat = btn.getAttribute('data-unlock');
 			apply('cell', 'off-' + rat, '解除 ' + rat.toUpperCase() + ' 小区锁定', {
-				btn: btn, okText: '确认解锁',
+				btn: btn, noSfun: true, okText: '确认解锁',
 				message: '将通过 QMI NAS 解除 ' + rat.toUpperCase() + ' 小区锁定，网络可能短暂重选。'
 			});
 		});
@@ -264,19 +264,26 @@ new_reset_wire = """		this.Q('lock-reset').onclick = function() {
 				? (pci !== '' ? ('nr:' + arfcn + ',' + pci) : ('nr:' + arfcn + ',any'))
 				: ('lte:' + arfcn + ',' + pci);
 			var desc = (rat === 'nr' ? 'NR ' : 'LTE ') + '频点 ' + arfcn + (pci !== '' ? (' · PCI ' + pci) : '（仅锁频点）');
-			apply('cell', key, '小区锁定：' + desc, { btn: this });
+			apply('cell', key, '小区锁定：' + desc, { btn: this, noSfun: true });
 		};
 
 		/* 邻区表逐行一键锁定（委托） */
 		var nbBox = this.Q('neigh');
 		if (nbBox) nbBox.addEventListener('click', function(ev) {
-			var btn = ev.target;
-			if (!btn.getAttribute || !btn.getAttribute('data-lock')) return;
+			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-lock]') : ev.target;
+			if (!btn || !btn.getAttribute || !btn.getAttribute('data-lock')) return;
 			var key = btn.getAttribute('data-lock');
-			apply('cell', key, '锁定小区 ' + key.replace(':', ' '), { btn: btn });
+			apply('cell', key, '锁定小区 ' + key.replace(':', ' '), { btn: btn, noSfun: true });
 		});"""
 assert old_reset_wire in ljtxt, "locks.js lock-reset wire mismatch"
 ljtxt = ljtxt.replace(old_reset_wire, new_reset_wire, 1)
+
+old_nb_loading = """			self.loading('neighbor', !st.cell || !!st.cell.neigh_pending || !!st.refreshing,
+				!!(st.cell && st.cell.error));"""
+new_nb_loading = """			self.loading('neighbor', !st.cell || !st.cell.ts || !!st.cell.neigh_pending,
+				!!(st.cell && st.cell.error));"""
+assert old_nb_loading in ljtxt, "locks.js neighbor loading mismatch"
+ljtxt = ljtxt.replace(old_nb_loading, new_nb_loading, 1)
 
 old_paint_srv = """		var ratTxt = (c.nr && c.nr.band) ? ((c.lte && c.lte.band) ? (c['5ga'] ? '5G-A NSA' : '5G NSA') : (c['5ga'] ? '5G-A SA' : '5G SA')) : 'LTE';
 		var sig = c.sig || {}, label = M.qLabel(sig.rsrp, sig.rsrq, sig.sinr);
@@ -370,7 +377,7 @@ new_paint_caps = """		var caps = l.caps || {};
 						var ratLabel = (rat === 'nr' ? '5G NR' : '4G LTE') + (btag ? ' · ' + btag : '');
 						return '<tr><td>' + M.esc(ratLabel) + '</td><td>' + M.esc(fp[0] || '?') + '</td>' +
 							'<td>' + M.esc((fp[1] === 'any' || fp[1] === '') ? '仅锁频点' : (fp[1] || '?')) + '</td>' +
-							'<td><button class="mud-lockbtn locked" data-unlock="' + M.esc(rat) + '">解锁 ' + (rat === 'nr' ? 'NR' : 'LTE') + '</button></td></tr>';
+							'<td><button type="button" class="mud-lockbtn on" data-unlock="' + M.esc(rat) + '">解锁 ' + (rat === 'nr' ? 'NR' : 'LTE') + '</button></td></tr>';
 					}).join('') + '</tbody></table>'
 				: '';
 		}

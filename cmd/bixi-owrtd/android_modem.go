@@ -533,7 +533,7 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						}
 						continue
 					}
-					n := map[string]any{"rat": "NR"}
+					n := map[string]any{"rat": "nr"}
 					if x := reCellPciVal.FindStringSubmatch(blk); x != nil {
 						if v := validIntPtr(x[1]); v != nil {
 							n["pci"] = *v
@@ -542,6 +542,9 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 					if x := reCellNrarfcn.FindStringSubmatch(blk); x != nil {
 						if v := validIntPtr(x[1]); v != nil {
 							n["arfcn"] = *v
+							if band, _ := nrArfcnToBandFreq(*v); band > 0 {
+								n["band"] = band
+							}
 						}
 					}
 					if x := reSsRsrp.FindStringSubmatch(blk); x != nil {
@@ -576,7 +579,7 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						}
 						continue
 					}
-					n := map[string]any{"rat": "LTE"}
+					n := map[string]any{"rat": "lte"}
 					if x := reCellPciVal.FindStringSubmatch(blk); x != nil {
 						if v := validIntPtr(x[1]); v != nil {
 							n["pci"] = *v
@@ -586,6 +589,9 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						if v := validIntPtr(x[1]); v != nil {
 							n["arfcn"] = *v
 							n["earfcn"] = *v
+							if band, _ := lteEarfcnToBandFreq(*v); band > 0 {
+								n["band"] = band
+							}
 						}
 					}
 					if x := reLteRsrp.FindStringSubmatch(blk); x != nil {
@@ -1759,36 +1765,17 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 
 	prefs := parseQmiSelPrefs(resp)
 	label, endc, work, desc, gran := formatModeFromPrefs(prefs)
-	lteBands := prefs.lteBands()
-	nrSABands := prefs.nrSABands()
-	nrNSABands := prefs.nrNSABands()
-	lteCSV := formatBandsCSV(lteBands)
-	nrSACSV := formatBandsCSV(nrSABands)
-	nrNSACSV := formatBandsCSV(nrNSABands)
+	extLTE := prefs.extLteBands()
+	lte64 := prefs.lte64Bands()
+	nrSA := prefs.nrSABands()
+	nrNSA := prefs.nrNSABands()
+	nrComb := prefs.nrCombinedBands()
 
-	// If only one of NR SA or NR NSA is narrowed to a subset of hardware caps, surface that locked subset
-	// so locks.js does not mistakenly show "Auto" due to the other domain remaining at full hardware mask.
-	isSubsetOfCaps := func(cur, hw []uint16) bool {
-		if len(cur) == 0 || len(hw) == 0 {
-			return false
-		}
-		set := make(map[uint16]bool, len(cur))
-		for _, b := range cur {
-			set[b] = true
-		}
-		for _, hb := range hw {
-			if !set[hb] {
-				return true
-			}
-		}
-		return false
-	}
-	nrLocked := nrSACSV
-	if nrLocked == "" {
-		nrLocked = nrNSACSV
-	} else if !isSubsetOfCaps(nrSABands, caps.NRBands) && isSubsetOfCaps(nrNSABands, caps.NRBands) {
-		nrLocked = nrNSACSV
-	}
+	lteSelected := pickEffectiveLteBands(caps.LTEBands, extLTE, lte64)
+	nrSelected := pickEffectiveNrBands(caps.NRBands, nrSA, nrNSA, nrComb)
+
+	lteCSV := formatBandsCSV(lteSelected)
+	nrLocked := formatBandsCSV(nrSelected)
 	if cells == nil {
 		cells = []string{}
 	}
@@ -1810,10 +1797,17 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 			"desc":  desc,
 		},
 		"endc": endc,
-		"lte":  map[string]any{"locked": lteCSV, "raw": lteCSV},
-		"nr":   map[string]any{"locked": nrLocked, "raw": fmt.Sprintf("sa=%s;nsa=%s", nrSACSV, nrNSACSV)},
-		"cell": firstCell,
-		"cells": cells,
+		"lte": map[string]any{
+			"locked": lteCSV,
+			"raw":    fmt.Sprintf("ext=%s;b64=%s", formatBandsCSV(extLTE), formatBandsCSV(lte64)),
+		},
+		"nr": map[string]any{
+			"locked": nrLocked,
+			"raw":    fmt.Sprintf("sa=%s;nsa=%s;comb=%s", formatBandsCSV(nrSA), formatBandsCSV(nrNSA), formatBandsCSV(nrComb)),
+		},
+		"ssp_tlvs": prefs.RawTLVs,
+		"cell":     firstCell,
+		"cells":    cells,
 		"write_caps": map[string]string{
 			"lte": capsCSV["lte"],
 			"nr":  capsCSV["nr"],
@@ -1827,6 +1821,70 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 		"volte":       nil,
 		"vonr":        nil,
 	}
+}
+
+func bandSubsetScore(cur, hw []uint16, maxBand uint16) (isProperSubset bool, matched int) {
+	if len(cur) == 0 || len(hw) == 0 {
+		return false, 0
+	}
+	set := make(map[uint16]bool, len(cur))
+	for _, b := range cur {
+		if maxBand == 0 || b <= maxBand {
+			set[b] = true
+		}
+	}
+	hwCount := 0
+	missing := false
+	for _, hb := range hw {
+		if maxBand > 0 && hb > maxBand {
+			continue
+		}
+		hwCount++
+		if set[hb] {
+			matched++
+		} else {
+			missing = true
+		}
+	}
+	if hwCount == 0 {
+		return false, 0
+	}
+	return missing && matched > 0, matched
+}
+
+func pickEffectiveLteBands(hw, extLTE, lte64 []uint16) []uint16 {
+	if sub, _ := bandSubsetScore(extLTE, hw, 0); sub {
+		return extLTE
+	}
+	if sub, _ := bandSubsetScore(lte64, hw, 64); sub {
+		return lte64
+	}
+	if len(extLTE) > 0 {
+		return extLTE
+	}
+	return lte64
+}
+
+func pickEffectiveNrBands(hw, nrSA, nrNSA, nrComb []uint16) []uint16 {
+	var best []uint16
+	bestScore := 0
+	for _, cand := range [][]uint16{nrSA, nrNSA, nrComb} {
+		if sub, score := bandSubsetScore(cand, hw, 0); sub {
+			if best == nil || score < bestScore {
+				best = cand
+				bestScore = score
+			}
+		}
+	}
+	if best != nil {
+		return best
+	}
+	for _, cand := range [][]uint16{nrSA, nrNSA, nrComb} {
+		if len(cand) > 0 {
+			return cand
+		}
+	}
+	return nil
 }
 
 func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any {

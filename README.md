@@ -38,7 +38,7 @@
 ```sh
 B=/data/adb/bixi_openwrt M=/data/adb/modules/bixi_openwrt BB=/data/adb/ksu/bin/busybox; \
 "$B/bin/bixi-owrtd" exec -- /usr/bin/curl -fL --retry 3 -o /run/bixi-owrt/update.zip \
-  "https://github.com/Akenari011/openwrt-ksu/releases/latest/download/openwrt-ksu-v1.0.0-r5.zip" && \
+  "https://github.com/Akenari011/openwrt-ksu/releases/latest/download/openwrt-ksu-v1.0.0-r6.zip" && \
 ("$B/bin/bixi-owrtd" stop || true) && \
 "$BB" unzip -o "$B/run/update.zip" -d "$M" && \
 rm -f "$B/bin/bixi-owrtd" "$B/run/update.zip" && \

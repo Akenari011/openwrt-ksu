@@ -367,5 +367,30 @@ func TestQmiUimAndMultiPciCellLock(t *testing.T) {
 	}
 }
 
+func TestPickEffectiveBandMasks(t *testing.T) {
+	hwLTE := []uint16{1, 3, 5, 8, 41, 66}
+	fullExt := []uint16{1, 3, 5, 8, 41, 66, 71}
+	full64 := []uint16{1, 3, 5, 8, 41}
+
+	if got := formatBandsCSV(pickEffectiveLteBands(hwLTE, fullExt, full64)); got != "1,3,5,8,41,66,71" {
+		t.Fatalf("expected full ExtLTE on auto, got %q", got)
+	}
+	if got := formatBandsCSV(pickEffectiveLteBands(hwLTE, fullExt, []uint16{1, 3})); got != "1,3" {
+		t.Fatalf("expected narrowed LTE64 lock 1,3, got %q", got)
+	}
+	if got := formatBandsCSV(pickEffectiveLteBands(hwLTE, []uint16{1, 3, 66}, []uint16{1, 3})); got != "1,3,66" {
+		t.Fatalf("expected ExtLTE lock 1,3,66, got %q", got)
+	}
+
+	hwNR := []uint16{1, 28, 41, 77, 78}
+	fullNR := []uint16{1, 28, 41, 77, 78, 79}
+	if got := formatBandsCSV(pickEffectiveNrBands(hwNR, fullNR, fullNR, []uint16{78})); got != "78" {
+		t.Fatalf("expected NR combined lock 78, got %q", got)
+	}
+	if got := formatBandsCSV(pickEffectiveNrBands(hwNR, fullNR, []uint16{41, 78}, fullNR)); got != "41,78" {
+		t.Fatalf("expected NR NSA lock 41,78, got %q", got)
+	}
+}
+
 
 

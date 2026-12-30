@@ -737,6 +737,21 @@ type qmiSelPrefs struct {
 	NRSA          []uint64 // 8 words (GET 0x2C)
 	HasNRNSA      bool
 	NRNSA         []uint64 // 8 words (GET 0x2D)
+	RawTLVs       map[string]int
+}
+
+func (p *qmiSelPrefs) lte64Bands() []uint16 {
+	if p.HasLTE64 {
+		return mask64ToBands(p.LTE64)
+	}
+	return nil
+}
+
+func (p *qmiSelPrefs) extLteBands() []uint16 {
+	if p.HasExtLTE {
+		return maskWordsToBands(p.ExtLTE)
+	}
+	return nil
 }
 
 func (p *qmiSelPrefs) lteBands() []uint16 {
@@ -745,6 +760,13 @@ func (p *qmiSelPrefs) lteBands() []uint16 {
 	}
 	if p.HasLTE64 {
 		return mask64ToBands(p.LTE64)
+	}
+	return nil
+}
+
+func (p *qmiSelPrefs) nrCombinedBands() []uint16 {
+	if p.HasNRCombined {
+		return maskWordsToBands(p.NRCombined)
 	}
 	return nil
 }
@@ -818,7 +840,15 @@ func describeRatMode(mask uint16) string {
 }
 
 func parseQmiSelPrefs(resp *qmiMessage) qmiSelPrefs {
-	var p qmiSelPrefs
+	p := qmiSelPrefs{RawTLVs: map[string]int{}}
+	if resp != nil {
+		for _, t := range resp.TLVs {
+			if t.Tag == qmiTLVResult {
+				continue
+			}
+			p.RawTLVs[fmt.Sprintf("0x%02x", t.Tag)] = len(t.Val)
+		}
+	}
 	if v, ok := resp.tlv(0x11); ok && len(v) == 2 {
 		p.HasMode = true
 		p.ModePref = binary.LittleEndian.Uint16(v)
@@ -942,6 +972,11 @@ func applyQmiSelUpdate(nas *qmiClient, upd qmiSelUpdate) error {
 				}
 			} else if err != nil {
 				return err
+			} else if !hasHigh {
+				// Best-effort sync of legacy 64-bit LTE TLV 0x15 so external tools reading 0x15 see the same lock.
+				var b [8]byte
+				binary.LittleEndian.PutUint64(b[:], upd.ExtLTE[0])
+				_ = sendStep("lte-bands-legacy-sync", newStep().with(0x15, b[:]))
 			}
 		} else {
 			var b [8]byte
@@ -1893,7 +1928,7 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 			rsrp := float64(int16(binary.LittleEndian.Uint16(l[off+4:off+6]))) / 10.0
 			band, _ := lteEarfcnToBandFreq(int(earfcn))
 			nb := map[string]any{
-				"rat":    "LTE",
+				"rat":    "lte",
 				"pci":    int(pci),
 				"arfcn":  int(earfcn),
 				"earfcn": int(earfcn),
@@ -1928,7 +1963,7 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 				rsrq := float64(int16(binary.LittleEndian.Uint16(inter[pos+2:pos+4]))) / 10.0
 				rsrp := float64(int16(binary.LittleEndian.Uint16(inter[pos+4:pos+6]))) / 10.0
 				nb := map[string]any{
-					"rat":    "LTE",
+					"rat":    "lte",
 					"pci":    int(pci),
 					"arfcn":  int(earfcn),
 					"earfcn": int(earfcn),
