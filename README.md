@@ -69,9 +69,13 @@ chmod +x build_module.sh
 
 ---
 
-## 致谢
+## 来源与致谢
 
-- [OpenWrt](https://openwrt.org/)
-- `luci-app-mu300` & `mu300-linux` 社区
-- [luci-theme-aurora](https://github.com/eamonxg/luci-theme-aurora)
-- [btsearch/bunnylock](https://github.com/btsearch/bunnylock) & [Fronsipswu/qcom-band-menu](https://github.com/Fronsipswu/qcom-band-menu)（高通 Android QRTR QMI 协议参考）
+- **[dikeckaan/mu300-linux](https://github.com/dikeckaan/mu300-linux)**（[`minikano-openwrt-feats`](https://github.com/dikeckaan/mu300-linux/tree/minikano-openwrt-feats) 分支）：本项目网页看板与核心管理界面（`luci-app-mu300`）直接衍生自此项目，由衷感谢原作者 **[dikeckaan](https://github.com/dikeckaan)** 以及维护者 **[kanoqwq (minikano)](https://github.com/kanoqwq/mu300-linux)** 与社区贡献者在 OpenWrt 5G 看板、蜂窝锁定、短信、流量与设备管理方面的长期投入与开源分享。
+- **[OpenWrt](https://openwrt.org/)**：轻量级路由器发行版与 LuCI 框架。
+- **[eamonxg/luci-theme-aurora](https://github.com/eamonxg/luci-theme-aurora)**：现代化 Aurora 主题与配置插件。
+- **[btsearch/bunnylock](https://github.com/btsearch/bunnylock)** & **[Fronsipswu/qcom-band-menu](https://github.com/Fronsipswu/qcom-band-menu)**：高通 Android `AF_QIPCRTR` QMI 锁频段、锁小区与 5G-A 基带状态协议参考。
+
+## 许可证
+
+本项目遵循 MIT 许可证发布，并完整保留上游项目（`dikeckaan/mu300-linux`）及各内置开源组件的原始版权声明，详见 [LICENSE](LICENSE)。
