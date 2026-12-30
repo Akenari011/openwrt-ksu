@@ -32,7 +32,7 @@ ucode_wrap() {
 
 case "${1:-}:${2:-}" in
     list:)
-        echo '{"get":{},"clients":{},"qr":{},"idle_get":{},"kick":{"mac":"String"},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String","txpower":"String"},"idle_set":{"minutes":"Number"}}'
+        echo '{"get":{},"clients":{},"qr":{},"idle_get":{},"kick":{"mac":""},"set":{"enabled":"","ssid":"","password":"","band":"","standard":"","security":"","hidden":"","country":"","txpower":""},"idle_set":{"minutes":0}}'
         ;;
     call:get)
         exec "$BRIDGE" '{"action":"hotspot_config_get"}' 15000
@@ -49,19 +49,19 @@ case "${1:-}:${2:-}" in
     call:idle_set)
         input=$(cat 2>/dev/null)
         req=$(printf '%s' "$input" | ucode_wrap idle_set) || { echo '{"ok":false,"error":"idle_invalid"}'; exit 0; }
-        "$BRIDGE" "$req" 15000 || true
+        printf '%s' "$req" | "$BRIDGE" - 15000 || true
         exit 0
         ;;
     call:set)
         input=$(cat 2>/dev/null)
         req=$(printf '%s' "$input" | ucode_wrap set) || { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
-        "$BRIDGE" "$req" 30000 || true
+        printf '%s' "$req" | "$BRIDGE" - 30000 || true
         exit 0
         ;;
     call:kick)
         input=$(cat 2>/dev/null)
         req=$(printf '%s' "$input" | ucode_wrap kick) || { echo '{"ok":false,"error":"invalid_mac"}'; exit 0; }
-        "$BRIDGE" "$req" 15000 || true
+        printf '%s' "$req" | "$BRIDGE" - 15000 || true
         exit 0
         ;;
     *)

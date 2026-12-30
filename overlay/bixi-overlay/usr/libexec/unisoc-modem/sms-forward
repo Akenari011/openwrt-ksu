@@ -97,6 +97,9 @@ public_ip() {
         *:*)
             _ip_lc=$(printf '%s' "$1" | tr 'A-F' 'a-f')
             case "$_ip_lc" in 2001:db8:*|2001:0db8:*) return 1 ;; esac
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                case "$_ip_lc" in fc00:*|64:ff9b:*) return 0 ;; esac
+            fi
             case "$_ip_lc" in [23]*) return 0 ;; *) return 1 ;; esac ;;
         *)
             _oldifs=$IFS; IFS=.; set -- $1; IFS=$_oldifs
@@ -119,19 +122,22 @@ public_ip() {
             return 0 ;;
     esac
 }
-resolve_public() { # hostname, port -> pinned curl --resolve argument
+resolve_public() { # hostname, port -> pinned curl --resolve argument (prefer IPv4 over IPv6)
     _resolved=$(nslookup "$1" 2>/dev/null | awk '/^Name:/ {answer=1} answer && /^Address:/ {print $2}')
     [ -n "$_resolved" ] || return 1
-    _picked=
+    _picked= _picked4= _picked6= _raw4= _raw6=
     while IFS= read -r _ip || [ -n "$_ip" ]; do
         public_ip "$_ip" || return 1
-        case "$_ip" in *:*) [ -n "$_picked" ] || { _picked="[$_ip]"; PICKED_IP=$_ip; } ;;
-            *) _picked=$_ip; PICKED_IP=$_ip ;;
+        case "$_ip" in
+            *:*) [ -n "$_picked6" ] || { _picked6="[$_ip]"; _raw6=$_ip; } ;;
+            *)   [ -n "$_picked4" ] || { _picked4=$_ip; _raw4=$_ip; } ;;
         esac
     done <<EOF_RESOLVED
 $_resolved
 EOF_RESOLVED
-    [ -n "$_picked" ] || return 1
+    if [ -n "$_picked4" ]; then _picked=$_picked4; PICKED_IP=$_raw4
+    elif [ -n "$_picked6" ]; then _picked=$_picked6; PICKED_IP=$_raw6
+    else return 1; fi
     RESOLVE="$1:$2:$_picked"
 }
 https_url() {
@@ -533,6 +539,11 @@ set_config() {
             smtp) [ -n "$smtp_host$smtp_username$smtp_to$smtp_password" ] ;;
             sms) [ -n "$sms_to_phone" ] ;;
         esac || { reply_error invalid_forward_config; return; }
+        if [ ! -r "$POOL/next_id" ] && [ -x "$SMS" ]; then
+            _sync_slot=0
+            [ "$profile" != sim1 ] || _sync_slot=1
+            MU300_SIM_SLOT=$_sync_slot MU300_SMS_POOL=$POOL "$SMS" sync >/dev/null 2>&1 || true
+        fi
         [ -r "$POOL/next_id" ] || { reply_error sms_list_unavailable; return; }
     fi
     power_read
@@ -592,27 +603,28 @@ blocked() {
 
 template_strings() {
     # Missing language in an existing config preserves the Chinese templates.
+    _tag="${nickname:-OpenWrt-KSU}"
     case "${template_language:-zh}" in
         en)
-            T_CALL='Incoming call'; T_SUBJECT_TEST='MU300 forwarding test'; T_TEST='MU300 SMS forwarding test'
-            T_SUBJECT_SMS='MU300 SMS notification'; T_FROM='SMS from'
-            T_SUBJECT_POWER='MU300 power notification'; T_POWER='Power status notification'
+            T_CALL='Incoming call'; T_SUBJECT_TEST="$_tag forwarding test"; T_TEST="$_tag SMS forwarding test"
+            T_SUBJECT_SMS="$_tag SMS notification"; T_FROM='SMS from'
+            T_SUBJECT_POWER="$_tag power notification"; T_POWER='Power status notification'
             T_DEVICE='Device'; T_FIRMWARE='Firmware'; T_UPTIME='Uptime'; T_SECONDS='seconds'
             T_CHARGE_STATUS='Charging status'; T_LEVEL='Battery level'; T_THRESHOLD='Battery alert'
             T_CHARGING='Charging'; T_DISCHARGING='Discharging'; T_NOT_CHARGING='Not charging'; T_FULL='Full'
             ;;
         tr)
-            T_CALL='Gelen arama'; T_SUBJECT_TEST='MU300 yönlendirme testi'; T_TEST='MU300 SMS yönlendirme testi'
-            T_SUBJECT_SMS='MU300 SMS bildirimi'; T_FROM='SMS gönderen:'
-            T_SUBJECT_POWER='MU300 güç bildirimi'; T_POWER='Güç durumu bildirimi'
+            T_CALL='Gelen arama'; T_SUBJECT_TEST="$_tag yönlendirme testi"; T_TEST="$_tag SMS yönlendirme testi"
+            T_SUBJECT_SMS="$_tag SMS bildirimi"; T_FROM='SMS gönderen:'
+            T_SUBJECT_POWER="$_tag güç bildirimi"; T_POWER='Güç durumu bildirimi'
             T_DEVICE='Cihaz'; T_FIRMWARE='Yazılım'; T_UPTIME='Çalışma süresi'; T_SECONDS='saniye'
             T_CHARGE_STATUS='Şarj durumu'; T_LEVEL='Pil seviyesi'; T_THRESHOLD='Pil uyarısı'
             T_CHARGING='Şarj oluyor'; T_DISCHARGING='Pil kullanılıyor'; T_NOT_CHARGING='Şarj olmuyor'; T_FULL='Dolu'
             ;;
         *)
-            T_CALL='来电提醒'; T_SUBJECT_TEST='MU300 转发测试'; T_TEST='MU300 短信转发测试'
-            T_SUBJECT_SMS='MU300 短信通知'; T_FROM='短信来自'
-            T_SUBJECT_POWER='MU300 电源通知'; T_POWER='电源状态通知'
+            T_CALL='来电提醒'; T_SUBJECT_TEST="$_tag 转发测试"; T_TEST="$_tag 短信转发测试"
+            T_SUBJECT_SMS="$_tag 短信通知"; T_FROM='短信来自'
+            T_SUBJECT_POWER="$_tag 电源通知"; T_POWER='电源状态通知'
             T_DEVICE='设备'; T_FIRMWARE='固件'; T_UPTIME='运行时间'; T_SECONDS='秒'
             T_CHARGE_STATUS='充电状态'; T_LEVEL='当前电量'; T_THRESHOLD='电量提醒'
             T_CHARGING='充电中'; T_DISCHARGING='放电中'; T_NOT_CHARGING='未充电'; T_FULL='已充满'
@@ -697,9 +709,10 @@ $(device_info)"; fi
     fi
     if [ "$method" = sms ]; then
         [ -n "$SMS" ] && [ -x "$SMS" ] || { DELIVER_RESULT=source_unavailable; return 1; }
-        # The local SMS adapter only supports one 70-unit UCS-2 part. Do not
-        # submit a message longer than that adapter supports.
-        [ "$(sms_units "$_content")" -le 70 ] ||
+        # QMI WMS supports multipart UCS-2 up to 600 units cleanly.
+        _sms_max=70
+        [ "${BIXI_OWRT_ANDROID_HOST:-0}" != "1" ] || _sms_max=600
+        [ "$(sms_units "$_content")" -le "$_sms_max" ] ||
             { DELIVER_RESULT=message_too_long; return 1; }
         _delivered=0
         while IFS= read -r _to || [ -n "$_to" ]; do
@@ -795,15 +808,15 @@ EOF_TARGET
         fi
         printf '%s\n' "$_request_headers" > "$_tmp.headers"
         case "${PICKED_IP:-}" in
-            198.18.*|198.19.*)
+            198.18.*|198.19.*|fc00:*|FC00:*)
                 set -- -q --proto '=https' --resolve "$RESOLVE" --max-redirs 0 --connect-timeout 8 \
-                    --max-time "$_request_timeout" --max-filesize 4096 --fail -sS \
+                    --max-time "$_request_timeout" --max-filesize 65536 --fail -sS \
                     -H "Content-Type: $_request_type; charset=utf-8" -H "@$_tmp.headers" \
                     -X "$_request_method" -o "$_tmp.reply" -w '%{http_code}'
                 ;;
             *)
                 set -- -q --noproxy '*' --proto '=https' --resolve "$RESOLVE" --max-redirs 0 --connect-timeout 6 \
-                    --max-time "$_request_timeout" --max-filesize 4096 --fail -sS \
+                    --max-time "$_request_timeout" --max-filesize 65536 --fail -sS \
                     -H "Content-Type: $_request_type; charset=utf-8" -H "@$_tmp.headers" \
                     -X "$_request_method" -o "$_tmp.reply" -w '%{http_code}'
                 ;;
@@ -862,7 +875,7 @@ process_sms() {
     _max=$(cat "$POOL/next_id" 2>/dev/null)
     number "$_max" || return 0
     _processed=0 _start_id=$last_id
-    while [ "$last_id" -lt "$_max" ] && [ "$_processed" -lt 1 ]; do
+    while [ "$last_id" -lt "$_max" ] && [ "$_processed" -lt 5 ]; do
         _id=$((last_id + 1))
         _file=$(message_file "$_id")
         # next_id is written before the message rename. Keep the newest
@@ -991,8 +1004,15 @@ test_send() {
         flock -n 8 || exit 1
     fi
     select_profile "${1:-shared}" || exit 1
+    _t_slot=0
     if [ "$profile" = sim1 ]; then
-        export MU300_SIM_SLOT=1 MU300_SMS_POOL=$POOL MU300_AT_DIR=/run/mu300-at4
+        _t_slot=1
+    elif [ "$profile" = shared ] && [ -r /run/mu300-data-sim-actual ]; then
+        _act_s=$(cat /run/mu300-data-sim-actual 2>/dev/null)
+        [ "$_act_s" = 1 ] && _t_slot=1
+    fi
+    if [ "$_t_slot" = 1 ]; then
+        export MU300_SIM_SLOT=1 MU300_SMS_POOL=$ROOT_POOL/sim1 MU300_AT_DIR=/run/mu300-at4
         export MU300_SMS_OP_LOCK=/tmp/mu300-sms-op-sim1.lock MU300_SMS_DIRECT_FLAG=/run/mu300-sms-direct-sim1
     else
         export MU300_SIM_SLOT=0 MU300_SMS_POOL=$ROOT_POOL MU300_AT_DIR=/run/mu300-at

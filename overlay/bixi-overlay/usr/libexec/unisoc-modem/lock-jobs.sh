@@ -15,9 +15,12 @@ job_status() {
     local age started pid
     job_path "$1" || { printf '{"ok":0,"state":"error","error":"操作结果已过期或不存在"}\n'; return; }
     if ! grep -Eq '"state":"(done|error)"' "$JOBDIR/result"; then
-        started=$(cat "$JOBDIR/started"); age=$(( $(job_uptime) - started ))
+        started=$(cat "$JOBDIR/started" 2>/dev/null); [ -n "$started" ] || started=0
+        age=$(( $(job_uptime) - started ))
         pid=$(cat "$JOBDIR/pid" 2>/dev/null)
-        if [ "$age" -gt "${MU300_JOB_TIMEOUT:-240}" ]; then
+        if [ "$age" -lt 0 ]; then
+            job_write error 0 '系统或容器已重启，原设置任务已失效'
+        elif [ "$age" -gt "${MU300_JOB_TIMEOUT:-240}" ]; then
             job_write error 0 '应用超时，请刷新确认模组状态'
         elif [ "$age" -gt 2 ] && { [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; }; then
             job_write error 0 '设置进程已中断，请刷新确认模组状态'
@@ -26,7 +29,7 @@ job_status() {
     cat "$JOBDIR/result"
 }
 job_acquire_submit() {
-    local owner born now
+    local owner born now diff
     if mkdir "$JOBROOT/submit" 2>/dev/null; then
         echo $$ > "$JOBROOT/submit/pid"
         job_uptime > "$JOBROOT/submit/at"
@@ -35,8 +38,10 @@ job_acquire_submit() {
     owner=$(cat "$JOBROOT/submit/pid" 2>/dev/null)
     born=$(cat "$JOBROOT/submit/at" 2>/dev/null)
     now=$(job_uptime)
+    diff=0
+    [ -n "$born" ] && diff=$(( now - born ))
     if { [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; } || \
-       { [ -n "$born" ] && [ $(( now - born )) -gt 15 ]; } || \
+       { [ -n "$born" ] && { [ "$diff" -gt 15 ] || [ "$diff" -lt 0 ]; }; } || \
        [ -z "$owner" ]; then
         rm -f "$JOBROOT/submit/pid" "$JOBROOT/submit/at" 2>/dev/null || true
         rmdir "$JOBROOT/submit" 2>/dev/null || true
@@ -49,7 +54,7 @@ job_acquire_submit() {
     return 1
 }
 job_start() {
-    local d n=0 active=0 id age
+    local d n=0 active=0 id age started
     validate_apply "$1" "$2" 2>/dev/null || {
         printf '{"ok":0,"error":%s}\n' "$(qs "$(validate_apply "$1" "$2" 2>&1)")"; return;
     }
@@ -62,9 +67,10 @@ job_start() {
     for d in "$JOBROOT"/??????????; do
         [ -d "$d" ] || continue
         job_status "${d##*/}" >/dev/null
-        age=$(( $(job_uptime) - $(cat "$d/started") ))
+        started=$(cat "$d/started" 2>/dev/null); [ -n "$started" ] || started=0
+        age=$(( $(job_uptime) - started ))
         if grep -Eq '"state":"(done|error)"' "$d/result"; then
-            if [ "$age" -gt 600 ] && ! kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then
+            if { [ "$age" -lt 0 ] || [ "$age" -gt 600 ]; } && ! kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then
                 rm -f "$d"/result "$d"/started "$d"/pid "$d"/error
                 rmdir "$d" 2>/dev/null || true
                 continue

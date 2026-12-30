@@ -47,14 +47,16 @@ var (
 	euiccCompatAIDs = []string{
 		"A0000005591010FFFFFFFF8900050500",
 		"A0000005591010FFFFFFFF8900000177",
+		"A0000005591010FFFFFFFF8900000188",
 	}
+	// Auto-probe ISD-R AID list: do NOT include euiccESTK management applet (...6D6774), which is not an ISD-R.
 	euiccAllAIDs = []string{
 		euiccISDR,
-		euiccESTK,
 		"A06573746B6D65FFFF4953442D522030",
 		"A06573746B6D65FFFF4953442D522031",
 		"A0000005591010FFFFFFFF8900050500",
 		"A0000005591010FFFFFFFF8900000177",
+		"A0000005591010FFFFFFFF8900000188",
 	}
 
 	reEuiccEID        = regexp.MustCompile(`^[0-9]{32}$`)
@@ -245,6 +247,38 @@ func isGlobalPublicIP(ip net.IP) bool {
 	return true
 }
 
+// isAllowedEuiccDialIP allows globally routable IPs, and when dialing a verified hostname over TLS+SNI
+// also allows transparent proxy Fake-IP ranges (Clash/Mihomo/sing-box 198.18.0.0/15, fc00::/18) and
+// well-known NAT64 (64:ff9b::/96) while still blocking loopback/RFC1918/link-local/fd00::/8 LAN SSRF.
+func isAllowedEuiccDialIP(ip net.IP, isHostname bool) bool {
+	if ip == nil {
+		return false
+	}
+	if isGlobalPublicIP(ip) {
+		return true
+	}
+	if !isHostname {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)
+	}
+	if len(ip) == net.IPv6len {
+		// Clash/Mihomo IPv6 fake-ip pool (fc00::/18) — excludes fd00::/8 private LAN ULA
+		if ip[0] == 0xfc && ip[1] == 0x00 && (ip[2]&0xc0) == 0x00 {
+			return true
+		}
+		// RFC 6052 Well-Known NAT64 prefix 64:ff9b::/96 (embedded IPv4 must be public or Fake-IP)
+		if ip[0] == 0x00 && ip[1] == 0x64 && ip[2] == 0xff && ip[3] == 0x9b &&
+			ip[4] == 0 && ip[5] == 0 && ip[6] == 0 && ip[7] == 0 &&
+			ip[8] == 0 && ip[9] == 0 && ip[10] == 0 && ip[11] == 0 {
+			embedded := net.IPv4(ip[12], ip[13], ip[14], ip[15])
+			return isGlobalPublicIP(embedded) || (embedded[0] == 198 && (embedded[1] == 18 || embedded[1] == 19))
+		}
+	}
+	return false
+}
+
 func resolveEuiccHost(ctx context.Context, host string) ([]net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return []net.IP{ip}, nil
@@ -359,8 +393,10 @@ func validateEuiccHTTPRequest(req map[string]any) (targetURL *url.URL, body []by
 			k := strings.TrimSpace(h[:idx])
 			v := strings.TrimSpace(h[idx+1:])
 			switch strings.ToLower(k) {
-			case "content-type", "user-agent", "x-admin-protocol", "accept":
+			case "content-type", "user-agent", "x-admin-protocol", "accept", "accept-encoding":
 				hdrs.Set(k, v)
+			case "content-length", "host":
+				// Managed safely by Go net/http based on target URL and body length
 			default:
 				return nil, nil, nil, &euiccError{Code: "server_request"}
 			}
@@ -408,6 +444,7 @@ func euiccDoHTTP(ctx context.Context, req map[string]any) (map[string]any, *euic
 		return nil, verr
 	}
 	host := u.Hostname()
+	isHostname := net.ParseIP(host) == nil
 	ips, rerr := resolveEuiccHost(ctx, host)
 	if rerr != nil {
 		return nil, &euiccError{Code: classifyEuiccHTTPError(rerr), Diagnostic: sanitizeEuiccDiag([]string{rerr.Error()})}
@@ -415,20 +452,26 @@ func euiccDoHTTP(ctx context.Context, req map[string]any) (map[string]any, *euic
 	if len(ips) == 0 {
 		return nil, &euiccError{Code: "server_address"}
 	}
-	// Every resolved IP must be globally routable (prevents RFC1918/loopback SSRF and DNS rebinding).
+	// Filter & verify resolved IPs; allow transparent proxy Fake-IP/NAT64 for hostnames with strict TLS+SNI.
+	allowed := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
-		if !isGlobalPublicIP(ip) {
+		if !isAllowedEuiccDialIP(ip, isHostname) {
 			return nil, &euiccError{Code: "server_address"}
 		}
+		allowed = append(allowed, ip)
 	}
+	// Prefer IPv4 first to avoid slow IPv6 blackhole timeouts on mobile/proxy networks.
+	sort.SliceStable(allowed, func(i, j int) bool {
+		return (allowed[i].To4() != nil) && (allowed[j].To4() == nil)
+	})
 
 	pool := loadEuiccCertPool()
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(dctx context.Context, network, _ string) (net.Conn, error) {
 			var dialErr error
-			d := net.Dialer{Timeout: 15 * time.Second}
-			for _, ip := range ips {
+			d := net.Dialer{Timeout: 12 * time.Second}
+			for _, ip := range allowed {
 				conn, err := d.DialContext(dctx, "tcp", net.JoinHostPort(ip.String(), "443"))
 				if err == nil {
 					return conn, nil
@@ -450,9 +493,15 @@ func euiccDoHTTP(ctx context.Context, req map[string]any) (map[string]any, *euic
 	}
 	defer tr.CloseIdleConnections()
 
+	timeout := 40 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+	}
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   40 * time.Second,
+		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -659,7 +708,7 @@ func classifyLpacFailure(rc int, final map[string]any, errLines []string) string
 }
 
 func isAllowedEuiccAID(aid string) bool {
-	if aid == "" {
+	if aid == "" || aid == euiccESTK {
 		return true
 	}
 	for _, a := range euiccAllAIDs {
@@ -945,14 +994,15 @@ func cleanEuiccNotifications(raw any) ([]map[string]any, *euiccError) {
 // ---------- Subprocess Execution Engine (QMI-QRTR APDU + Go Native HTTP-stdio) ----------
 
 type lpacStreamMsg struct {
-	stream string // "out" or "err"
-	line   []byte
-	eof    bool
+	stream   string // "out" or "err"
+	line     []byte
+	eof      bool
+	overflow bool
 }
 
 func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout time.Duration,
 	progressCb func(stage string, extra map[string]any),
-	ctrl *euiccJobControl, interactivePreview bool) (any, *euiccError) {
+	ctrl *euiccJobControl, interactivePreview bool, quietProbe bool) (any, *euiccError) {
 
 	lpacBin := findEuiccLpac(b.baseDir)
 	if lpacBin == "" {
@@ -988,10 +1038,13 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
 		return nil, &euiccError{Code: "lpac_exec_failed"}
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
 		if os.IsNotExist(err) {
 			return nil, &euiccError{Code: "lpac_missing"}
 		}
@@ -1001,21 +1054,27 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 		ctrl.setProc(cmd)
 	}
 
+	var stopOnce sync.Once
 	stopChild := func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			done := make(chan struct{})
-			go func() {
-				_, _ = cmd.Process.Wait()
-				close(done)
-			}()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				<-done
+		stopOnce.Do(func() {
+			_ = stdin.Close()
+			_ = stdout.Close()
+			_ = stderr.Close()
+			if cmd.Process != nil {
+				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+				done := make(chan struct{})
+				go func() {
+					_, _ = cmd.Process.Wait()
+					close(done)
+				}()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+					<-done
+				}
 			}
-		}
+		})
 	}
 
 	defer func() {
@@ -1028,12 +1087,24 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	msgCh := make(chan lpacStreamMsg, 64)
 	pumpDone := make(chan struct{})
 	pump := func(r io.Reader, name string) {
-		br := bufio.NewReaderSize(r, 256*1024)
+		br := bufio.NewReaderSize(r, 64*1024)
+		var buf bytes.Buffer
 		for {
-			line, rerr := br.ReadBytes('\n')
-			if len(line) > 0 {
-				cp := make([]byte, len(line))
-				copy(cp, line)
+			frag, isPrefix, rerr := br.ReadLine()
+			if len(frag) > 0 {
+				if buf.Len()+len(frag) > euiccMaxLine {
+					select {
+					case msgCh <- lpacStreamMsg{stream: name, overflow: true}:
+					case <-pumpDone:
+					}
+					return
+				}
+				buf.Write(frag)
+			}
+			if !isPrefix && (buf.Len() > 0 || rerr == nil) {
+				cp := make([]byte, buf.Len())
+				copy(cp, buf.Bytes())
+				buf.Reset()
 				select {
 				case msgCh <- lpacStreamMsg{stream: name, line: cp}:
 				case <-pumpDone:
@@ -1041,6 +1112,16 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 				}
 			}
 			if rerr != nil {
+				if buf.Len() > 0 {
+					cp := make([]byte, buf.Len())
+					copy(cp, buf.Bytes())
+					buf.Reset()
+					select {
+					case msgCh <- lpacStreamMsg{stream: name, line: cp}:
+					case <-pumpDone:
+						return
+					}
+				}
 				select {
 				case msgCh <- lpacStreamMsg{stream: name, eof: true}:
 				case <-pumpDone:
@@ -1054,16 +1135,17 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	defer close(pumpDone)
 
 	var (
-		final       map[string]any
-		httpErr     *euiccError
-		errLines    []string
-		errBytes    int
-		outBytes    int64
-		eofCount    int
-		metadata    = map[string]string{}
-		deadline    = time.Now().Add(timeout)
-		tick        = time.NewTicker(250 * time.Millisecond)
-		cancelCh    <-chan struct{}
+		final        map[string]any
+		httpErr      *euiccError
+		errLines     []string
+		errBytes     int
+		outBytes     int64
+		eofCount     int
+		previewDecl  bool
+		metadata     = map[string]string{}
+		deadline     = time.Now().Add(timeout)
+		tick         = time.NewTicker(250 * time.Millisecond)
+		cancelCh     <-chan struct{}
 	)
 	defer tick.Stop()
 	if ctrl != nil {
@@ -1077,6 +1159,9 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 		}
 		if time.Now().After(deadline) {
 			stopChild()
+			if previewDecl {
+				return nil, &euiccError{Code: "cancelled"}
+			}
 			return nil, &euiccError{Code: "operation_timeout"}
 		}
 
@@ -1090,6 +1175,10 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 		case msg = <-msgCh:
 		}
 
+		if msg.overflow {
+			stopChild()
+			return nil, &euiccError{Code: "lpac_reply"}
+		}
 		if msg.eof {
 			eofCount++
 			continue
@@ -1142,7 +1231,11 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 				stopChild()
 				return nil, &euiccError{Code: "lpac_reply"}
 			}
-			hctx, hcancel := context.WithTimeout(context.Background(), 45*time.Second)
+			httpTimeout := 45 * time.Second
+			if rem := time.Until(deadline); rem > 0 && rem < httpTimeout {
+				httpTimeout = rem
+			}
+			hctx, hcancel := context.WithTimeout(context.Background(), httpTimeout)
 			if ctrl != nil {
 				go func() {
 					select {
@@ -1155,6 +1248,10 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 			reply, herr := euiccDoHTTP(hctx, payload)
 			hcancel()
 			if herr != nil {
+				if previewDecl {
+					stopChild()
+					return nil, &euiccError{Code: "cancelled"}
+				}
 				httpErr = herr
 				stopChild()
 				return nil, herr
@@ -1170,6 +1267,9 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 			respJSON = append(respJSON, '\n')
 			if _, werr := stdin.Write(respJSON); werr != nil {
 				stopChild()
+				if previewDecl {
+					return nil, &euiccError{Code: "cancelled"}
+				}
 				return nil, &euiccError{Code: "lpac_reply"}
 			}
 
@@ -1229,13 +1329,21 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 				if accept {
 					ch = 'y'
 				}
-				_, _ = stdin.Write([]byte{ch})
+				if _, werr := stdin.Write([]byte{ch}); werr != nil {
+					stopChild()
+					if !accept {
+						return nil, &euiccError{Code: "cancelled"}
+					}
+					return nil, &euiccError{Code: "lpac_exec_failed"}
+				}
 				if progressCb != nil {
 					progressCb("preview_done", map[string]any{"accepted": accept})
 				}
 				if !accept {
-					stopChild()
-					return nil, &euiccError{Code: "cancelled"}
+					// Give lpac up to 5s to finish ES9+.CancelSession cleanly so one-time activation codes are released.
+					previewDecl = true
+					deadline = time.Now().Add(5 * time.Second)
+					continue
 				}
 				deadline = time.Now().Add(timeout)
 			}
@@ -1255,6 +1363,9 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	}
 
 	waitErr := cmd.Wait()
+	if previewDecl {
+		return nil, &euiccError{Code: "cancelled"}
+	}
 	rc := 0
 	if waitErr != nil {
 		if ee, ok := waitErr.(*exec.ExitError); ok {
@@ -1269,12 +1380,14 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	if rc != 0 || final == nil || jsonInt(final["code"], -1) != 0 {
 		code := classifyLpacFailure(rc, final, errLines)
 		diag := sanitizeEuiccDiag(errLines)
-		aidShort := aid
-		if len(aidShort) > 16 {
-			aidShort = aidShort[:12] + ".." + aidShort[len(aidShort)-4:]
+		if !quietProbe || (code != "not_euicc" && code != "apdu_select") {
+			aidShort := aid
+			if len(aidShort) > 16 {
+				aidShort = aidShort[:12] + ".." + aidShort[len(aidShort)-4:]
+			}
+			fmt.Fprintf(os.Stderr, "bixi-owrtd: euicc lpac failed code=%s rc=%d slot=%d aid=%s msg=%q diag=%q\n",
+				code, rc, slotIdx, aidShort, truncateStr(jsonStr(final["message"]), 120), diag)
 		}
-		fmt.Fprintf(os.Stderr, "bixi-owrtd: euicc lpac failed code=%s rc=%d slot=%d aid=%s msg=%q diag=%q\n",
-			code, rc, slotIdx, aidShort, truncateStr(jsonStr(final["message"]), 120), diag)
 		return nil, &euiccError{Code: code, Diagnostic: diag}
 	}
 	return final["data"], nil
@@ -1286,6 +1399,14 @@ func isHardEuiccError(code string) bool {
 	switch code {
 	case "lpac_missing", "qrtr_service_unavailable", "no_sim", "cancelled",
 		"operation_timeout", "operation_busy", "lpac_exec_failed":
+		return true
+	}
+	return false
+}
+
+func isTransientRefreshErr(code string) bool {
+	switch code {
+	case "no_sim", "apdu_reply", "channel_open_failed", "not_euicc", "lpac_exec_failed":
 		return true
 	}
 	return false
@@ -1305,7 +1426,7 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 	}
 
 	run := func(args []string, timeout time.Duration, preview bool) (any, *euiccError) {
-		return b.runLpac(args, slotIdx, effectiveAID, timeout, progressCb, ctrl, preview)
+		return b.runLpac(args, slotIdx, effectiveAID, timeout, progressCb, ctrl, preview, false)
 	}
 
 	candidates := euiccAllAIDs
@@ -1318,8 +1439,9 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 		sawNotEuicc bool
 		lastErr     *euiccError
 	)
-	for _, cand := range candidates {
-		rawInfo, err := b.runLpac([]string{"chip", "info"}, slotIdx, cand, 90*time.Second, progressCb, ctrl, false)
+	for i, cand := range candidates {
+		quiet := len(candidates) > 1 && i < len(candidates)-1
+		rawInfo, err := b.runLpac([]string{"chip", "info"}, slotIdx, cand, 90*time.Second, progressCb, ctrl, false, quiet)
 		if err == nil {
 			cleaned, cerr := cleanEuiccInfo(rawInfo)
 			if cerr == nil {
@@ -1368,7 +1490,7 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 				mask |= 1 << idx
 				continue
 			}
-			rawSE, err := b.runLpac([]string{"chip", "info"}, slotIdx, seAID, 60*time.Second, nil, ctrl, false)
+			rawSE, err := b.runLpac([]string{"chip", "info"}, slotIdx, seAID, 60*time.Second, nil, ctrl, false, true)
 			if err == nil {
 				if _, cerr := cleanEuiccInfo(rawSE); cerr == nil {
 					mask |= 1 << idx
@@ -1521,6 +1643,7 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 			sort.Ints(selected)
 		}
 		processed, failed := 0, 0
+		failedItems := make([]map[string]any, 0)
 		if len(selected) > 0 && progressCb != nil {
 			progressCb("submitted", nil)
 		}
@@ -1536,12 +1659,20 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 					return nil, nerr
 				}
 				failed++
+				item := map[string]any{"seq": seq, "error": nerr.Code}
+				if nerr.Diagnostic != "" {
+					item["diagnostic"] = nerr.Diagnostic
+				}
+				failedItems = append(failedItems, item)
 			} else {
 				processed++
 			}
 		}
 		info["processed"] = processed
 		info["failed"] = failed
+		if len(failedItems) > 0 {
+			info["failed_items"] = failedItems
+		}
 		if progressCb != nil {
 			progressCb("command_completed", nil)
 		}
@@ -1551,19 +1682,25 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 		progressCb("reading_profiles", nil)
 	}
 
-	// After enable/disable, Qualcomm Modem triggers a UICC SIM REFRESH; allow brief retry on transient readback error.
+	// After enable/disable/download/delete, Qualcomm Modem may trigger a UICC SIM REFRESH (up to ~12-15s).
 	var profiles []map[string]string
 	maxAttempts := 1
-	if req.Action == "enable" || req.Action == "disable" {
-		maxAttempts = 3
+	if req.Action == "enable" || req.Action == "disable" || req.Action == "download" || req.Action == "delete" {
+		maxAttempts = 5
 	}
+	refreshDelays := []time.Duration{0, 1500 * time.Millisecond, 2500 * time.Millisecond, 4000 * time.Millisecond, 5000 * time.Millisecond}
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
-			time.Sleep(time.Duration(attempt) * 1500 * time.Millisecond)
+			d := refreshDelays[attempt]
+			select {
+			case <-time.After(d):
+			case <-ctrl.cancelCh:
+				return nil, &euiccError{Code: "cancelled"}
+			}
 		}
 		rawP, perr := run([]string{"profile", "list"}, 90*time.Second, false)
 		if perr != nil {
-			if attempt+1 < maxAttempts && (perr.Code == "no_sim" || perr.Code == "apdu_reply" || perr.Code == "channel_open_failed") {
+			if attempt+1 < maxAttempts && isTransientRefreshErr(perr.Code) {
 				continue
 			}
 			return nil, perr
@@ -1597,9 +1734,27 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 		}
 	}
 
-	rawN, nerr := run([]string{"notification", "list"}, 90*time.Second, false)
-	if nerr != nil {
-		return nil, nerr
+	var rawN any
+	var nerr *euiccError
+	notifAttempts := 1
+	if maxAttempts > 1 {
+		notifAttempts = 3
+	}
+	for attempt := 0; attempt < notifAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(time.Duration(attempt) * 1500 * time.Millisecond):
+			case <-ctrl.cancelCh:
+				return nil, &euiccError{Code: "cancelled"}
+			}
+		}
+		rawN, nerr = run([]string{"notification", "list"}, 90*time.Second, false)
+		if nerr == nil {
+			break
+		}
+		if attempt+1 >= notifAttempts || !isTransientRefreshErr(nerr.Code) {
+			return nil, nerr
+		}
 	}
 	notifs, nerr := cleanEuiccNotifications(rawN)
 	if nerr != nil {
@@ -1643,6 +1798,7 @@ func (b *BridgeServer) euiccPerform(req *euiccJobReq, progressCb func(string, ma
 
 	if mutated {
 		invalidateModemCache()
+		invalidateQmiUimStatusCache()
 	}
 	return info, nil
 }
@@ -1739,8 +1895,8 @@ func (b *BridgeServer) handleEuiccJobStart(raw map[string]any) map[string]any {
 		euiccJobsMu.Unlock()
 		return b.handleEuiccJobStatus(req.Job)
 	}
-	for _, s := range euiccJobsMem {
-		if jsonStr(s["state"]) == "running" {
+	for jid, s := range euiccJobsMem {
+		if jsonStr(s["state"]) == "running" && euiccControls[jid] != nil {
 			euiccJobsMu.Unlock()
 			return map[string]any{"ok": 0, "error": "operation_busy"}
 		}
@@ -1936,18 +2092,27 @@ func (b *BridgeServer) handleEuiccJobAnswer(raw map[string]any) map[string]any {
 		return map[string]any{"ok": 0, "error": "invalid_request"}
 	}
 	jobID := jsonStr(raw["job"])
-	st := b.handleEuiccJobStatus(jobID)
-	if jsonInt(st["ok"], 0) == 0 || jsonStr(st["state"]) != "running" {
-		return map[string]any{"ok": 0, "error": "operation_interrupted"}
-	}
-	if prev, _ := st["preview"].(bool); !prev {
-		return map[string]any{"ok": 0, "error": "invalid_request"}
+	if _, verr := b.euiccJobPath(jobID); verr != nil {
+		return map[string]any{"ok": 0, "error": verr.Code}
 	}
 	euiccJobsMu.Lock()
+	state := euiccJobsMem[jobID]
 	ctrl := euiccControls[jobID]
-	euiccJobsMu.Unlock()
-	if ctrl == nil {
+	if state == nil || jsonStr(state["state"]) != "running" || ctrl == nil {
+		euiccJobsMu.Unlock()
 		return map[string]any{"ok": 0, "error": "operation_interrupted"}
+	}
+	prev, _ := state["preview"].(bool)
+	euiccJobsMu.Unlock()
+
+	ctrl.mu.Lock()
+	awaiting := prev && ctrl.awaitPreview
+	if awaiting {
+		ctrl.awaitPreview = false
+	}
+	ctrl.mu.Unlock()
+	if !awaiting {
+		return map[string]any{"ok": 0, "error": "invalid_request"}
 	}
 	select {
 	case ctrl.previewCh <- accept:
@@ -1958,16 +2123,17 @@ func (b *BridgeServer) handleEuiccJobAnswer(raw map[string]any) map[string]any {
 }
 
 func (b *BridgeServer) handleEuiccJobCancel(jobID string) map[string]any {
-	st := b.handleEuiccJobStatus(jobID)
-	if jsonInt(st["ok"], 0) == 0 || jsonStr(st["state"]) != "running" {
-		return map[string]any{"ok": 0, "error": "operation_interrupted"}
+	if _, verr := b.euiccJobPath(jobID); verr != nil {
+		return map[string]any{"ok": 0, "error": verr.Code}
 	}
 	euiccJobsMu.Lock()
+	state := euiccJobsMem[jobID]
 	ctrl := euiccControls[jobID]
 	euiccJobsMu.Unlock()
-	if ctrl != nil {
-		ctrl.cancel()
+	if state == nil || jsonStr(state["state"]) != "running" || ctrl == nil {
+		return map[string]any{"ok": 0, "error": "operation_interrupted"}
 	}
+	ctrl.cancel()
 	return map[string]any{"ok": 1}
 }
 

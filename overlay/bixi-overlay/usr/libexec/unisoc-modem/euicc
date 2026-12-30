@@ -5,7 +5,7 @@ BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
 method=${1:-}
 
 if [ "$method" = "list" ]; then
-    echo '{"start":{"job":"String","slot":"String","action":"String","transport":"String","eid":"String","iccid":"String","nickname":"String","activation":"String","confirmation":"String","confirm":"String","aid":"String","sequences":"Array","remove":"Boolean","scan_se":"Boolean"},"status":{"job":"String"},"current":{},"answer":{"job":"String","accept":"Boolean"},"cancel":{"job":"String"}}'
+    echo '{"start":{"job":"","slot":"","action":"","transport":"","eid":"","iccid":"","nickname":"","activation":"","confirmation":"","confirm":"","aid":"","sequences":[],"remove":false,"scan_se":false},"status":{"job":""},"current":{},"answer":{"job":"","accept":false},"cancel":{"job":""}}'
     exit 0
 fi
 
@@ -44,5 +44,5 @@ req=$(printf '%s' "$input" | BIXI_EUICC_METHOD="$method" /usr/bin/ucode -e '
     print(sprintf("%J", out));
 ' 2>/dev/null) || { echo '{"ok":0,"error":"invalid_request"}'; exit 0; }
 
-"$BRIDGE" "$req" 15000 || true
+printf '%s' "$req" | "$BRIDGE" - 15000 || true
 exit 0

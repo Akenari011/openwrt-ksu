@@ -4,30 +4,23 @@
 'require rpc';
 'require mu300.refresh as R';
 'require mu300.common as M';
-'require mu300.boot-controls as Boot';
 'require mu300.sim-radio as SimRadio';
 'require mu300.sim-pin as SimPin';
 
-/* MU300 状态看板 -- LuCI 落地页（menu.d 挂在 admin/home）。
+/* OpenWrt-KSU 状态看板 -- LuCI 落地页（menu.d 挂在 admin/home）。
  *
- * 布局：顶部驻网卡片是唯一的卡片；其余都是全宽分区（链路与流量 / 邻区 / 无线·局域网·
- * 设备·SIM / 快捷控制）。锁频、短信、AT 终端在「蜂窝」子菜单。
- *
- * 状态走 status，网速独立走无 AT 的 rates；隐藏页面停止轮询。
- * 状态默认 2 s 一轮、网速 1 s 一轮；慢档数据分段发布并保留尚未完成的旧值。
- * 邻区行内「锁定」走 lock_set cell（SFUN 重启协议栈，约半分钟断网）；锁定状态来自
- * lock_get（页面加载时取一次，锁定操作后刷新）。 */
+ * 布局：顶部驻网卡片 + 全宽分区（链路与流量 / 无线·局域网·设备·SIM / 快捷控制 / 邻区）。
+ * 状态走 mu300status.status，网速独立走 mu300rates.rates；隐藏页面停止轮询。
+ * 严格遵循 3GPP 制式铁律：5G-A 仅限纯 SA 多载波或 SA NR_ADVANCED；绝不把纯 LTE 标为 5G。 */
 
-// NR SA may roam while the LTE registration is absent. Never confuse the
-// permission to roam with the current network's registration state.
 function roamingLabel(cell, absent) {
-    if (absent) return '否';
-    var states = [cell && cell.reg5g, cell && cell.reg].filter(function(r) {
-        return r && r.stat != null;
-    }).map(function(r) { return Number(r.stat); });
-    if (states.some(function(n) { return n === 5 || n === 10; })) return '是';
-    if (states.some(function(n) { return n === 1 || n === 9; })) return '否';
-    return '--';
+	if (absent) return '否';
+	var states = [cell && cell.reg5g, cell && cell.reg].filter(function(r) {
+		return r && r.stat != null;
+	}).map(function(r) { return Number(r.stat); });
+	if (states.some(function(n) { return n === 5 || n === 10; })) return '是';
+	if (states.some(function(n) { return n === 1 || n === 9; })) return '否';
+	return '--';
 }
 
 var DEFAULT_POLL_S = 2;
@@ -38,8 +31,6 @@ var callNetperfGet = rpc.declare({ object: 'unisoc-network-performance', method:
 
 function pollSeconds(value) { return R.seconds(value); }
 
-/* 工程口只提供 MCS/BLER；调制方式按 3GPP 常用 MCS table 1 就地换算，
- * 不为展示项增加 AT 请求。LTE 上行的 MCS 分界与下行/NR 不同。 */
 function modulation(mcs, rat, uplink) {
 	if (mcs == null || isNaN(Number(mcs))) return '--';
 	mcs = Number(mcs);
@@ -60,6 +51,7 @@ function radioMetricRows(label, rat, cell) {
 	var ulMcs = cell && cell.ul_mcs != null ? cell.ul_mcs : null;
 	var dlBler = cell && cell.dl_bler != null ? cell.dl_bler : null;
 	var ulBler = cell && cell.ul_bler != null ? cell.ul_bler : null;
+	if (dlMcs == null && ulMcs == null && dlBler == null && ulBler == null) return '';
 	var prefix = label ? label + ' ' : '';
 	var pair = function(a, b, suffix) {
 		return (a != null ? a + suffix : '--') + ' / ' + (b != null ? b + suffix : '--');
@@ -68,6 +60,37 @@ function radioMetricRows(label, rat, cell) {
 		'<span class="mud-v" title="按当前 MCS 估算">' + modulation(dlMcs, rat, false) + ' / ' + modulation(ulMcs, rat, true) + '</span></div>' +
 		'<div class="mud-r"><span class="mud-k">' + prefix + 'MCS 下/上</span><span class="mud-v">' + pair(dlMcs, ulMcs, '') + '</span></div>' +
 		'<div class="mud-r"><span class="mud-k">' + prefix + 'BLER 下/上</span><span class="mud-v">' + pair(dlBler, ulBler, '%') + '</span></div>';
+}
+
+function formatWifiEnc(enc) {
+	if (!enc) return '--';
+	var map = {
+		'sae-mixed': 'WPA2/WPA3 混合',
+		'sae': 'WPA3-SAE',
+		'psk2': 'WPA2-PSK',
+		'psk2+ccmp': 'WPA2-PSK',
+		'psk-mixed': 'WPA/WPA2',
+		'none': '开放（无密码）',
+		'open': '开放（无密码）'
+	};
+	return map[String(enc).toLowerCase()] || String(enc);
+}
+
+function formatOpLabel(op, arg) {
+	if (op === 'data') return arg === 'down' ? '断开数据连接' : '建立数据连接';
+	if (op === 'radio') return arg === 'off' ? '关闭蜂窝射频' : '打开蜂窝射频';
+	if (op === 'wifi') return arg === 'off' ? '关闭 Wi-Fi 热点' : '打开 Wi-Fi 热点';
+	if (op === 'modem-reset') return '重启调制解调器';
+	return String(op || '操作');
+}
+
+function formatLockCellConfirm(key) {
+	var parts = String(key || '').split(':');
+	var rat = parts[0] === 'nr' ? '5G NR' : (parts[0] === 'lte' ? '4G LTE' : String(parts[0] || '').toUpperCase());
+	var fp = (parts[1] || '').split(',');
+	var freq = fp[0] || '--';
+	var pci = fp[1] && fp[1] !== 'any' ? ('PCI ' + fp[1]) : '仅锁频点';
+	return rat + ' · 频点 ' + freq + ' · ' + pci;
 }
 
 return view.extend({
@@ -91,14 +114,16 @@ return view.extend({
 		});
 		this._disposed = false;
 		var active = function() { return !self._disposed && root.isConnected; };
-		this._pinNotice=SimPin.notice({active:active,selected:M.selectedSlot,navigate:function(){window.location.href=L.url('admin/modem/sim');}});
-		// Refresh routing with the existing visible-page status cycle, without AT.
-        // A card switched by another client must not keep an old IMEI caption.
-        var homeStatus=function() {
-            return Promise.all([M.callStatus(),M.callSimGet().catch(function(){return null;})])
-                .then(function(rows){return rows[0];});
-        };
-        this._stopStatus = R.poll(homeStatus, function(st) { self.update(st || {}); },
+		this._pinNotice = SimPin.notice({
+			active: active,
+			selected: M.selectedSlot,
+			navigate: function() { window.location.href = L.url('admin/modem/sim'); }
+		});
+		var homeStatus = function() {
+			return Promise.all([M.callStatus(), M.callSimGet().catch(function() { return null; })])
+				.then(function(rows) { return rows[0]; });
+		};
+		this._stopStatus = R.poll(homeStatus, function(st) { self.update(st || {}); },
 			function() { return intervalMs; }, null, null, active);
 		this._stopRates = R.poll(M.callRates, function(sample) { self.updateRates(sample); },
 			function() { return 1000; }, function() { self.updateRates(null); },
@@ -135,7 +160,7 @@ return view.extend({
 	},
 
 	unload: function() {
-		if(this._pinNotice)this._pinNotice.dispose();
+		if (this._pinNotice) this._pinNotice.dispose();
 		this._disposed = true;
 		if (this._accelInitTimer) { clearTimeout(this._accelInitTimer); this._accelInitTimer = null; }
 		if (this._accelTimer) { clearInterval(this._accelTimer); this._accelTimer = null; }
@@ -159,26 +184,45 @@ return view.extend({
 			chips.push('<span class="mud-tag">TCP: ' + M.esc(String(n.current).toUpperCase()) + '</span>');
 		}
 		if (a) {
-			chips.push('<span class="mud-tag">IRQ/RPS: ' + M.esc(a.irq_rps ? '开' : '关') + '</span>');
-			chips.push('<span class="mud-tag">mihomo大核: ' + M.esc(a.mihomo_bigcore ? '开' : '关') + '</span>');
+			var irqTxt = a.irq_rps_status === 'partial' ? '部分生效' : (a.irq_rps ? '已开启' : '关');
+			chips.push('<span class="mud-tag">RPS/RFS: ' + M.esc(irqTxt) + '</span>');
+			var mhTxt = a.mihomo_bigcore ? (a.mihomo_running ? '运行中' : '待机') : '关';
+			chips.push('<span class="mud-tag">代理大核: ' + M.esc(mhTxt) + '</span>');
 			if (a.flow_offload_supported === false) {
-				chips.push('<span class="mud-tag">转发: 硬件IPA</span>');
+				chips.push('<span class="mud-tag">转发: 硬件 IPA</span>');
 			} else {
 				var offloadTxt = a.flow_paused_for_mihomo ? '避让暂停' : (a.flow_active ? '运行中' : (a.flow_offload ? '已开' : '关'));
 				chips.push('<span class="mud-tag">卸载: ' + M.esc(offloadTxt) + '</span>');
 			}
 		}
 		var devUrl = typeof L !== 'undefined' && typeof L.url === 'function' ? L.url('admin', 'modem', 'device') : '#';
-		chips.push('<a class="mud-tag" href="' + M.esc(devUrl) + '" style="text-decoration:none">配置 →</a>');
+		chips.push('<a class="mud-tag" href="' + M.esc(devUrl) + '" style="text-decoration:none">' + M.esc(M.translate('配置')) + ' →</a>');
 		strip.innerHTML = chips.join(' ');
 		strip.hidden = false;
 	},
 
 	updateRates: function(sample) {
+		var devTag = M.v('rate-dev');
 		if (!sample || !sample.available) {
 			this.lastNet = null;
+			this.lastRateDev = null;
+			this.dlHist = [];
+			this.ulHist = [];
 			M.set('dl', '--'); M.set('ul', '--');
+			var sdl = M.v('spark-dl'), sul = M.v('spark-ul');
+			if (sdl) sdl.innerHTML = '';
+			if (sul) sul.innerHTML = '';
+			if (devTag) { devTag.textContent = ''; devTag.hidden = true; }
 			return;
+		}
+		if (devTag) {
+			if (sample.device) {
+				devTag.textContent = sample.device;
+				devTag.hidden = false;
+			} else {
+				devTag.textContent = '';
+				devTag.hidden = true;
+			}
 		}
 		var devChanged = this.lastRateDev && sample.device && sample.device !== this.lastRateDev;
 		if (devChanged) {
@@ -231,14 +275,10 @@ return view.extend({
   </div>
 </div>
 
-<div class="mud-card mud-boot-notice" id="mud-boot-notice" hidden style="padding:1rem;margin-bottom:1rem;gap:.75rem;align-items:center;flex-wrap:wrap">
-  <div style="flex:1;min-width:12rem"><b>当前为临时启动 OpenWrt</b><div>是否将 OpenWrt 设为默认启动？不会立即重启或断网。</div></div>
-  <button class="mud-btn" id="mud-btn-default">设为默认启动</button>
-</div>
 <div class="mud-card mud-body">
 
 <div class="mud-sec">
-  <h3>链路与流量</h3>
+  <h3 class="mud-home-heading"><span class="mud-heading-label">链路与流量</span><span class="mud-tag" id="mud-rate-dev" hidden style="font-weight:500;letter-spacing:0"></span></h3>
   <div class="mud-charts">
     <div class="mud-chart" style="color:var(--brand,var(--primary,#2f7bf6))">
       <div class="t"><b id="mud-dl">--</b><span>下行速率</span></div>
@@ -269,15 +309,11 @@ return view.extend({
     </div>
     <div>
       <div class="mud-rows" id="mud-lteanchor"></div>
-      <div class="mud-rows" id="mud-radio-metrics">
-        <div class="mud-r"><span class="mud-k">调制方式 下/上</span><span class="mud-v">-- / --</span></div>
-        <div class="mud-r"><span class="mud-k">MCS 下/上</span><span class="mud-v">-- / --</span></div>
-        <div class="mud-r"><span class="mud-k">BLER 下/上</span><span class="mud-v">-- / --</span></div>
-      </div>
+      <div class="mud-rows" id="mud-radio-metrics"></div>
       <div class="mud-rows">
         <div class="mud-r"><span class="mud-k">频宽</span><span class="mud-v" id="mud-bw">--</span></div>
-        <div class="mud-r"><span class="mud-k">QCI</span><span class="mud-v" id="mud-qci">--</span></div>
-        <div class="mud-r"><span class="mud-k">AMBR 下/上</span><span class="mud-v" id="mud-ambr">--</span></div>
+        <div class="mud-r" id="mud-row-qci" hidden><span class="mud-k">QCI</span><span class="mud-v" id="mud-qci">--</span></div>
+        <div class="mud-r" id="mud-row-ambr" hidden><span class="mud-k">AMBR 下/上</span><span class="mud-v" id="mud-ambr">--</span></div>
       </div>
     </div>
   </div>
@@ -360,47 +396,46 @@ return view.extend({
 	},
 
 	wireCardLinks: function(root) {
-        var self = this;
-        root.querySelectorAll('a[data-mud-page]').forEach(function(card) {
-            var page = card.getAttribute('data-mud-page');
-            var url = L.url('admin', 'modem', page);
-            if (page === 'battery') {
-                self._powerCard = card;
-                self._powerCardUrl = url;
-            } else {
-                card.href = url;
-                card.title = M.translate(page === 'traffic' ? '流量管理' : 'CPU 设置');
-            }
-        });
-    },
+		var self = this;
+		root.querySelectorAll('a[data-mud-page]').forEach(function(card) {
+			var page = card.getAttribute('data-mud-page');
+			var url = L.url('admin', 'modem', page);
+			if (page === 'battery') {
+				self._powerCard = card;
+				self._powerCardUrl = url;
+			} else {
+				card.href = url;
+				card.title = M.translate(page === 'traffic' ? '流量管理' : 'CPU 设置');
+			}
+		});
+	},
 
 	wire: function(root) {
-        this.wireCardLinks(root);
+		this.wireCardLinks(root);
 		var self = this;
 		this.identShown = false;
 		this.dlHist = []; this.ulHist = [];
 		this.lastNet = null; this.lastCpu = null; this.lastFullTs = 0;
 		this.lockedCell = '';
-		/* render() 在节点挂进文档之前运行，这里相对 root 查找（挂载后 update 用全文档查找） */
 		var q = function(id) { return root.querySelector('#mud-' + id); };
 
-		/* 统一反馈：按钮转圈（M.busy）+ 顶部 toast，与锁定/短信页同一框架 */
 		var act = function(op, arg, note, btn) {
 			if (op === 'wifi') { if (self._wifiBusy) return; self._wifiBusy = true; btn.disabled = true; }
+			var opLabel = formatOpLabel(op, arg);
 			M.busy(btn, true);
-			M.toast(note || ('正在执行 ' + op + ' …'), { type: 'busy' });
+			M.toast(note || ('正在执行：' + opLabel + ' …'), { type: 'busy' });
 			return L.resolveDefault(((op === 'os' || op === 'reboot' || op === 'poweroff') ? M.callBootAct(op, arg) : M.callAct(op, arg))).then(function(r) {
-                if(op==='radio' && r && r.ok && r.id)
-                    return SimRadio.wait(r,function(){return !self._disposed && root.isConnected;}).then(function(done) {
-                        return done && Object.assign({},done,{op:'radio '+arg});
-                    },function(error){return {ok:0,error:error.message};});
-                return r;
-            }).then(function(r) {
+				if (op === 'radio' && r && r.ok && r.id)
+					return SimRadio.wait(r, function() { return !self._disposed && root.isConnected; }).then(function(done) {
+						return done && Object.assign({}, done, { op: opLabel });
+					}, function(error) { return { ok: 0, error: error.message }; });
+				return r;
+			}).then(function(r) {
 				r = r || {};
 				M.busy(btn, false);
 				if (self._disposed || !root.isConnected) return;
 				if (op === 'wifi' && r.ok == null) {
-					M.toast('热点连接可能已中断，请重新连接后确认状态', {type:'info'}); return;
+					M.toast('热点连接可能已中断，请重新连接后确认状态', { type: 'info' }); return;
 				}
 				if (op === 'wifi' && !r.ok && r.error && String(r.error).indexOf('无线热点') >= 0) {
 					M.toast(r.error, { type: 'error' });
@@ -409,14 +444,15 @@ return view.extend({
 					}
 					return;
 				}
-				M.toast(r.ok ? (r.pending ? '热点配置已保存，正在应用' : ((r.started ? '已后台执行：' : '已执行：') + (r.op || op))) : ('失败：' + (r.error || '未知错误')),
-					{ type: r.ok ? 'success' : 'error' });
+				var msg = r.ok
+					? (r.pending ? '热点配置已保存，正在应用' : ((r.started ? '已后台执行：' : '已完成：') + opLabel))
+					: ('失败：' + (r.error || '未知错误'));
+				M.toast(msg, { type: r.ok ? 'success' : 'error' });
 			}, function() { M.busy(btn, false); M.toast('调用失败', { type: 'error' }); }).finally(function() {
 				if (op === 'wifi') { self._wifiBusy = false; btn.disabled = false; }
 			});
 		};
-		/* Keep one confirmation/action in flight. Cancel, Escape and leaving
-		 * this view must never turn into a control request. */
+
 		var confirmAction = function(btn, title, body, options, op, arg, note) {
 			if (self._disposed || self._quickPending || btn.disabled) return;
 			self._quickPending = true;
@@ -428,57 +464,56 @@ return view.extend({
 		q('btn-data').onclick = function() {
 			var up = self.lastInfo && self.lastInfo.wan && self.lastInfo.wan.up;
 			return confirmAction(this, up ? '断开数据连接' : '建立数据连接',
-				up ? '将断开蜂窝数据连接，依赖此连接的设备将无法上网。' : '将建立蜂窝数据连接，可能产生流量费用。',
-				{ danger: !!up }, 'data', up ? 'down' : 'up', up ? '正在断开数据连接…' : '正在拨号…');
+				up ? '将关闭系统蜂窝移动数据，依赖此连接的设备将无法上网。' : '将开启系统蜂窝移动数据，可能产生流量费用。',
+				{ danger: !!up }, 'data', up ? 'down' : 'up', up ? '正在断开数据连接…' : '正在开启移动数据…');
 		};
 		q('btn-radio').onclick = function() {
 			var on = self.lastCell && self.lastCell.cfun === 1;
 			return confirmAction(this, on ? '关闭蜂窝射频' : '打开蜂窝射频',
-				on ? '关闭后该卡无法通话、收发短信或上网，设置会在重启后保留。' : '将开启所选卡的射频，设置会在重启后保留。',
-				{ danger: !!on }, 'radio', on ? 'off' : 'on');
+				on ? '将在 Android 系统中停用当前所选 SIM 卡（无法通话、收发短信或上网），重启后仍按系统设置生效。' : '将在 Android 系统中启用当前所选 SIM 卡并恢复蜂窝射频。',
+				{ danger: !!on }, 'radio', on ? 'off' : 'on', on ? '正在关闭该卡射频…' : '正在开启该卡射频…');
 		};
 		q('btn-wifi').onclick = function() {
 			var wifi = self.lastInfo && self.lastInfo.wifi;
 			if (!wifi || wifi.available === 0 || wifi.pending || self._wifiBusy) return;
 			var on = self.lastInfo && self.lastInfo.wifi && self.lastInfo.wifi.up;
 			return confirmAction(this, on ? '关闭 Wi-Fi 热点' : '打开 Wi-Fi 热点',
-				on ? '热点客户端会断开；若正通过此热点管理设备，需要重新连接后才能继续访问。' : '将使用已保存的配置开启 Wi-Fi 热点。',
-				{ danger: !!on }, 'wifi', on ? 'off' : 'on');
+				on ? '热点客户端会断开；若正通过此热点管理设备，需要重新连接后才能继续访问。' : '将使用已保存的系统热点配置开启 Wi-Fi 热点。',
+				{ danger: !!on }, 'wifi', on ? 'off' : 'on', on ? '正在关闭 Wi-Fi 热点…' : '正在开启 Wi-Fi 热点…');
 		};
 		q('btn-modem').onclick = function() {
-			return confirmAction(this, '重启调制解调器', '通过 QMI DMS 软复位基带，Wi-Fi 热点不受影响，蜂窝短暂重连（约 10–30 秒）。',
-				{ danger: true }, 'modem-reset', null);
+			return confirmAction(this, '重启调制解调器', '将向高通基带发送重置请求并重新注册蜂窝网络，Wi-Fi 热点不受影响，蜂窝可能短暂断连（约 10–30 秒）。',
+				{ danger: true }, 'modem-reset', null, '正在重启调制解调器…');
 		};
-		Boot.bind(self, root, act, function() { return !self._disposed && root.isConnected; });
 		q('reveal').onclick = function() {
 			self.identShown = !self.identShown;
-			M.v('reveal').textContent = self.identShown ? '隐藏卡号信息' : '显示卡号信息';
+			M.v('reveal').textContent = M.translate(self.identShown ? '隐藏卡号信息' : '显示卡号信息');
 			self.paintIdent(self.lastCell);
 		};
 
-		/* 邻区行内锁定（事件委托） */
+		/* 邻区行内锁定（事件委托，使用 closest 避免点到子元素失效） */
 		q('neigh').addEventListener('click', function(ev) {
-			var btn = ev.target;
-			if (!btn.getAttribute || !btn.getAttribute('data-lock')) return;
+			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-lock]') : ev.target;
+			if (!btn || !btn.getAttribute || !btn.getAttribute('data-lock')) return;
 			var key = btn.getAttribute('data-lock');
-			M.confirmBox('锁定小区 ' + key.replace(':', ' ') + '?', '将通过 QMI NAS 锁定该小区，蜂窝可能短暂重选。', { danger: false })
+			M.confirmBox('锁定小区？', '目标：' + formatLockCellConfirm(key) + '\n将通过高通 QMI NAS 锁定该小区，蜂窝可能短暂重选。', { danger: false, okText: '锁定' })
 				.then(function(go) {
-				if (!go || self._disposed || self._locking) return;
-				self._locking = true;
-				M.busy(btn, true);
-				self._lockToast = M.toast('正在确认设置结果…', { type: 'busy' });
-				M.callLockSet('cell', key).then(function(r) {
-					return M.waitLockJob(r, function() { return !self._disposed; });
-				}).then(function() {
-					if (!self._disposed) M.toast('已应用并核对模组状态', { type: 'success' });
-				}).catch(function(error) {
-					if (!self._disposed) M.toast('锁定失败：' + (error.message || error), { type: 'error' });
-				}).finally(function() {
-					self._locking = false; M.busy(btn, false);
-					if (self._lockToast) self._lockToast.close();
-					self.refreshLock();
+					if (!go || self._disposed || self._locking) return;
+					self._locking = true;
+					M.busy(btn, true);
+					self._lockToast = M.toast('正在确认设置结果…', { type: 'busy' });
+					M.callLockSet('cell', key).then(function(r) {
+						return M.waitLockJob(r, function() { return !self._disposed; });
+					}).then(function() {
+						if (!self._disposed) M.toast('已应用并核对模组状态', { type: 'success' });
+					}).catch(function(error) {
+						if (!self._disposed) M.toast('锁定失败：' + (error.message || error), { type: 'error' });
+					}).finally(function() {
+						self._locking = false; M.busy(btn, false);
+						if (self._lockToast) self._lockToast.close();
+						self.refreshLock();
+					});
 				});
-			});
 		});
 		this.refreshLock();
 	},
@@ -497,13 +532,16 @@ return view.extend({
 		var id = cell && cell.ident;
 		var mask = function(s) {
 			if (!s) return '--';
-			return this.identShown ? s : s.substring(0, 4) + '****' + s.substring(s.length - 3);
+			s = String(s);
+			if (this.identShown) return s;
+			if (s.length <= 4) return '****';
+			if (s.length <= 7) return s.substring(0, 2) + '****' + s.substring(s.length - 1);
+			return s.substring(0, 4) + '****' + s.substring(s.length - 3);
 		}.bind(this);
 		var modem = (this.lastInfo && this.lastInfo.modem) || {};
 		var imeis = modem.imeis || [];
 		[0, 1].forEach(function(slot) {
 			M.set('imei-slot' + (slot + 1), 'IMEI' + (slot + 1) + ' (' + M.slotName(slot) + ')');
-			// A same-slot full snapshot can arrive before the background identity job.
 			var value = imeis[slot] || (cell && Number(cell.card != null ? cell.card : M.selectedSlot()) === slot && id && id.imei);
 			M.set('imei' + (slot + 1), mask(value));
 			var badge = M.v('imei-active' + (slot + 1));
@@ -531,7 +569,6 @@ return view.extend({
 			this._bootEl.classList.remove('mud-booting');
 			this._bootEl = null;
 		}
-		/* 快档覆盖：sig（服务小区/注册）盖在慢档缓存 c 的对应字段上 */
 		this._slowCell = M.mergeCell(this._slowCell, st.cell);
 		var pending = !st.cell || !st.cell.ts || !!st.cell.partial;
 		var progress = M.v('slow-progress');
@@ -544,31 +581,35 @@ return view.extend({
 		if (s && !s.error && (!c || !c.ts || (s.ts || 0) >= c.ts)) {
 			if (c && c.card != null && s.card != null && c.card !== s.card) c = null;
 			if (c && !c.error && s.partial) {
-				/* 核心首包先更新驻网状态，但不让临时 CESQ 空值擦掉上一份工程信号。 */
 				c = Object.assign({}, c, {
 					ts: s.ts, card: s.card, cfun: s.cfun, reg: s.reg, reg5g: s.reg5g
 				});
 			} else c = c ? Object.assign({}, c, {
 				ts: s.ts, card: s.card, cfun: s.cfun, reg: s.reg, reg5g: s.reg5g,
-				sig_src: s.sig_src, sig: s.sig, lte: s.lte, nr: s.nr, nr5g: s.nr5g || c.nr5g
+				operator: s.operator || c.operator,
+				sig_src: s.sig_src, sig: s.sig, lte: s.lte, nr: s.nr,
+				nr5g: (s.nr5g !== undefined ? s.nr5g : c.nr5g)
 			}) : Object.assign({}, s);
-			/* A newer successful read supersedes the slow tier's old failure. */
 			delete c.error;
 		}
 		var viewedSlot = Number(c && c.card != null ? c.card : M.selectedSlot());
 		var sim = i.modem && i.modem.sims && i.modem.sims[viewedSlot];
-		if(this._pinNotice){var pinSlot=String(M.selectedSlot()),pinSim=i.modem&&i.modem.sims&&i.modem.sims[Number(pinSlot)];this._pinNotice.observe(pinSlot,pinSim&&Number(pinSim.slot)===Number(pinSlot)?pinSim.state:'unknown');}
+		if (this._pinNotice) {
+			var pinSlot = String(M.selectedSlot());
+			var pinSim = i.modem && i.modem.sims && i.modem.sims[Number(pinSlot)];
+			this._pinNotice.observe(pinSlot, pinSim && Number(pinSim.slot) === Number(pinSlot) ? pinSim.state : 'unknown');
+		}
 		var absent = !!(sim && sim.state === 'absent' && Number(sim.slot) === viewedSlot);
-		// SIM removal clears subscription/network data, while equipment identity
-		// and the real RF readback remain meaningful without a card.
 		if (absent) {
 			var equipment = c && c.ident;
-			c = { card: sim.slot, cfun: c && c.cfun, ident: equipment ? {
-				imei: equipment.imei, mfg: equipment.mfg, model: equipment.model, fw: equipment.fw
-			} : null };
+			c = {
+				card: sim.slot, cfun: c && c.cfun,
+				ident: equipment ? {
+					imei: equipment.imei, mfg: equipment.mfg, model: equipment.model, fw: equipment.fw
+				} : null
+			};
 		}
 		this.lastCell = c;
-		/* 慢档数据（邻区/运营商/身份）只在整份缓存的时间戳变化时重绘 */
 		var fullTs = [c && c.card, st.cell && st.cell.ts, st.cell && st.cell.partial || 0,
 			st.cell && st.cell.neigh_pending || 0, c && c.error || '', absent ? 'absent' : ''].join(':');
 		var slowChanged = fullTs !== this.lastFullTs;
@@ -580,27 +621,35 @@ return view.extend({
 
 		var sig = c && !c.error ? (c.sig || {}) : {};
 		var rsrp = sig.rsrp, rsrq = sig.rsrq, sinr = sig.sinr;
-		/* 4G 时 sig 就是 LTE 块（后端 sig_src 优先 NR > LTE > CESQ），c.lte.sinr
-		 * 是同一数据源的另一个时间戳——仅作 sinr 缺失时的回退，绝不并列展示 */
 		if (sinr == null && c && c.lte && !c.nr && c.lte.sinr != null) sinr = c.lte.sinr;
 		var label = M.qLabel(rsrp, rsrq, sinr), score = M.qScore({ rsrp: rsrp, rsrq: rsrq, sinr: sinr });
 		var col = M.qCol(label);
 
 		var rat = absent ? '未插卡' : '--';
 		var nr5g = (!absent && c && !c.error && c.nr5g && typeof c.nr5g === 'object') ? c.nr5g : {};
+		var lteCarriers = (!absent && c && !c.error && c.lte && Array.isArray(c.lte.carriers))
+			? c.lte.carriers.filter(function(item) { return item && (item.band || item.earfcn != null); }) : [];
 		var is5ga = false;
 		var hasNr = false;
 		var hasLte = false;
 		if (!absent && c && !c.error) {
-			hasNr = !!(c.nr && (c.nr.band || c.nr.arfcn != null || c.nr.rsrp != null));
+			/* 严格 3GPP 制式判定：绝不以孤立 RSRP 伪造 5G；5G-A 仅限纯 SA；纯 LTE 绝不标 5G */
+			hasNr = !!(c.nr && (c.nr.band || c.nr.arfcn != null));
 			hasLte = !!(c.lte && (c.lte.band || c.lte.earfcn != null));
-			is5ga = !!(hasNr && (nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
-			if (hasNr && hasLte) rat = is5ga ? '5G-A NSA' : '5G NSA';
-			else if (hasNr) rat = is5ga ? '5G-A SA' : '5G SA';
-			else if (hasLte) {
-				var act = (c.operator && c.operator.act) || (c.reg && c.reg.act);
-				rat = (act == 13) ? '5G NSA' : (act == 11 || act == 18 || act == 19) ? '5G' : (act == 7 || act == 10) ? '4G' : (act >= 2 && act <= 6) ? '3G' : '4G';
-			} else if (c.cfun === 0) rat = '无线电已关';
+			is5ga = !!(hasNr && !hasLte && (nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
+			if (hasNr && hasLte) {
+				rat = '5G NSA';
+			} else if (hasNr) {
+				rat = is5ga ? '5G-A' : '5G SA';
+			} else if (hasLte) {
+				var act = (c.operator && c.operator.act != null ? c.operator.act : (c.reg && c.reg.act));
+				var hasLteCa = lteCarriers.length > 1 || !!(c.lte && c.lte.ca);
+				if (act >= 2 && act <= 6) rat = '3G';
+				else if (act === 0 || act === 1) rat = '2G';
+				else rat = hasLteCa ? '4G+' : '4G';
+			} else if (c.cfun === 0) {
+				rat = '无线电已关';
+			}
 		}
 		if (c && c.error) { rat = '无应答'; col = M.qCol('较差'); is5ga = false; }
 		var ratEl = M.v('rat');
@@ -612,7 +661,7 @@ return view.extend({
 		if (badge5ga) {
 			if (is5ga) {
 				var ccNum = Number(nr5g.ca_count);
-				badge5ga.textContent = (isFinite(ccNum) && ccNum >= 2) ? ('5G-A · ' + ccNum + 'CC') : '5G-A · NR-CA';
+				badge5ga.textContent = (isFinite(ccNum) && ccNum >= 2) ? ('5G-A · ' + ccNum + 'CC') : '5G-A · SA';
 				badge5ga.hidden = false;
 			} else {
 				badge5ga.hidden = true;
@@ -626,7 +675,6 @@ return view.extend({
 		}
 
 		var oper = M.carrierName(c && c.operator);
-		/* COPS 空时（重启后的过渡态），从 IMSI 前 5-6 位推导 PLMN */
 		if (oper === '--' && c && c.ident && c.ident.imsi) {
 			var imsi = c.ident.imsi;
 			var plmn5 = imsi.substring(0, 5), plmn6 = imsi.substring(0, 6);
@@ -635,8 +683,9 @@ return view.extend({
 		M.set('op', oper + (score != null ? ' · 信号 ' + label + ' ' + score.toFixed(1) + ' 分' : ' · 信号 ' + label));
 
 		var cl = [];
-		var nrCarriers = (!absent && c && !c.error && Array.isArray(nr5g.carriers)) ? nr5g.carriers.filter(function(item) { return item && (item.band || item.arfcn != null); }) : [];
-		if (nrCarriers.length > 0) {
+		var nrCarriers = (!absent && c && !c.error && Array.isArray(nr5g.carriers))
+			? nr5g.carriers.filter(function(item) { return item && (item.band || item.arfcn != null); }) : [];
+		if (nrCarriers.length > 0 && hasNr) {
 			nrCarriers.forEach(function(item) {
 				var prefix = item.role ? (item.role + ' ') : '';
 				var bandTxt = item.band_name ? String(item.band_name) : (item.band ? ('n' + item.band) : 'NR');
@@ -654,7 +703,6 @@ return view.extend({
 				(c.nr.pci != null ? ' · PCI ' + c.nr.pci : '') +
 				(c.nr.arfcn != null ? ' · ARFCN ' + c.nr.arfcn : ''));
 		}
-		var lteCarriers = (!absent && c && !c.error && c.lte && Array.isArray(c.lte.carriers)) ? c.lte.carriers.filter(function(item) { return item && (item.band || item.earfcn != null); }) : [];
 		if (lteCarriers.length > 1) {
 			lteCarriers.forEach(function(item) {
 				var role = item.role || 'LTE';
@@ -690,14 +738,19 @@ return view.extend({
 		var radioMetrics = '';
 		if (hasNr) radioMetrics += radioMetricRows('5G', 'nr', c.nr);
 		if (hasLte) radioMetrics += radioMetricRows('4G', 'lte', c.lte);
-		M.v('radio-metrics').innerHTML = radioMetrics || radioMetricRows('', 'nr', null);
+		M.v('radio-metrics').innerHTML = radioMetrics;
 		var totalBw = nr5g.total_bw_mhz != null && Number(nr5g.total_bw_mhz) > 0
 			? Number(nr5g.total_bw_mhz) + ' MHz' + (nr5g.ca_count >= 2 ? (' (' + nr5g.ca_count + 'CC)') : '')
 			: (nrk && nrk.bw_mhz ? nrk.bw_mhz + ' MHz' : (c && c.lte && c.lte.bw) || '--');
 		M.set('bw', totalBw);
 		var qos = c && c.qos;
-		M.set('qci', qos && qos.qci != null ? qos.qci : '--');
-		M.set('ambr', qos && qos.dl != null ? qos.dl + ' / ' + qos.ul + ' Mbps' : '--');
+		var hasQci = !!(qos && qos.qci != null);
+		var hasAmbr = !!(qos && qos.dl != null);
+		var rowQci = M.v('row-qci'), rowAmbr = M.v('row-ambr');
+		if (rowQci) rowQci.hidden = !hasQci;
+		if (rowAmbr) rowAmbr.hidden = !hasAmbr;
+		M.set('qci', hasQci ? qos.qci : '--');
+		M.set('ambr', hasAmbr ? qos.dl + ' / ' + qos.ul + ' Mbps' : '--');
 
 		var w = i.wan || {};
 		var traffic = i.traffic && i.traffic.clock_ok && i.ts - i.traffic.updated_at < 30 ? i.traffic : null;
@@ -710,7 +763,11 @@ return view.extend({
 		M.set('apn', w.apn || '--');
 		M.set('roaming', roamingLabel(c, absent));
 		M.set('sess', w.uptime ? M.fmtUptime(w.uptime) : '--');
-		var regmap = { 0: '未注册', 1: '已注册', 2: '搜索中', 3: '注册被拒', 4: '未知', 5: '已注册（漫游）', 7: '仅紧急', 8: '仅紧急', 10: '已注册' };
+		var regmap = {
+			0: '未注册', 1: '已注册', 2: '搜索中', 3: '注册被拒', 4: '未知',
+			5: '已注册（漫游）', 6: '已注册（仅短信）', 7: '仅紧急', 8: '仅紧急',
+			9: '已注册（含 CSFB）', 10: '已注册（漫游·仅短信）'
+		};
 		var reg = absent ? '未插卡' : '--';
 		if (c && c.reg) {
 			reg = regmap[c.reg.stat] || ('状态 ' + c.reg.stat);
@@ -740,7 +797,7 @@ return view.extend({
 		var wf = i.wifi || {};
 		M.set('ssid', wf.ssid || '--');
 		M.set('chan', (wf.channel || '--') + (wf.band ? '（' + wf.band + (wf.width ? ' · ' + wf.width : '') + '）' : ''));
-		M.set('wenc', wf.enc || '--');
+		M.set('wenc', formatWifiEnc(wf.enc));
 		M.set('whid', wf.hidden == 1 ? '已隐藏' : '否');
 		M.set('wcountry', wf.country || '--');
 		M.set('whostapd', wf.hostapd ? '运行中' : '未运行');
@@ -749,25 +806,25 @@ return view.extend({
 		M.set('lanip', (i.lan && i.lan.ip) || '--');
 		M.set('wcl', (wf.clients_n != null ? wf.clients_n : '--') + ' 台');
 		M.set('wleases', (i.lan ? i.lan.leases : '--') + ' 条');
+		/* AP 视角 tx=下发给客户端(↓)，rx=客户端上传(↑) */
 		M.v('clist').innerHTML = (wf.clients || []).map(function(cl) {
 			var l = cl.signal != null ? (cl.signal >= -55 ? '优秀' : cl.signal >= -67 ? '良好' : cl.signal >= -80 ? '一般' : '较差') : '未知';
 			return '<div class="mud-cli"><div class="t"><b>' + M.esc(cl.host || cl.ip || cl.mac) + '</b>' +
 				(cl.signal != null ? '<span style="color:' + M.qCol(l) + ';font-variant-numeric:tabular-nums">' + cl.signal + ' dBm</span>' : '') +
 				'</div><div class="s">' + (cl.ip ? M.esc(cl.ip) + ' · ' : '') + M.esc(cl.mac) +
-				((cl.tx || cl.rx) ? ' · ↑' + M.esc(cl.tx || '--') + ' ↓' + M.esc(cl.rx || '--') : '') +
+				((cl.tx || cl.rx) ? ' · ↓' + M.esc(cl.tx || '--') + ' ↑' + M.esc(cl.rx || '--') : '') +
 				(cl.conn ? ' · ' + M.esc(cl.conn) : '') + '</div></div>';
 		}).join('') || '';
-		/* 近期 DHCP 租约：没人连着的时候这里也能看出谁来过 */
 		M.v('leases').innerHTML = (i.lan && i.lan.list && i.lan.list.length)
 			? i.lan.list.slice(0, 8).map(function(l) {
-					return '<div class="mud-cli"><div class="t"><b>' + M.esc(l.host || l.ip || '?') + '</b>' +
-						'<span class="mud-sub">' + (l.left >= 3600 ? Math.round(l.left / 3600) + ' 小时' : Math.max(0, Math.round(l.left / 60)) + ' 分') + '</span>' +
-						'</div><div class="s">' + (l.ip ? M.esc(l.ip) + ' · ' : '') + M.esc(l.mac) + '</div></div>';
-				}).join('')
+				return '<div class="mud-cli"><div class="t"><b>' + M.esc(l.host || l.ip || '?') + '</b>' +
+					'<span class="mud-sub">' + (l.left >= 3600 ? Math.round(l.left / 3600) + ' 小时' : Math.max(0, Math.round(l.left / 60)) + ' 分') + '</span>' +
+					'</div><div class="s">' + (l.ip ? M.esc(l.ip) + ' · ' : '') + M.esc(l.mac) + '</div></div>';
+			}).join('')
 			: '';
 
 		var t = i.temps || {};
-		M.v('temps').innerHTML = [ [ 'SoC', t.soc ], [ 'CPU', t.cpu ], [ '调制解调器', t.modem ], [ '主板', t.board ] ]
+		M.v('temps').innerHTML = [['SoC', t.soc], ['CPU', t.cpu], ['调制解调器', t.modem], ['主板', t.board]]
 			.filter(function(x) { return x[1] != null; })
 			.map(function(x) {
 				var lab = x[1] >= 75 ? '较差' : x[1] >= 60 ? '一般' : '良好';
@@ -783,7 +840,6 @@ return view.extend({
 			}
 		}
 		this.lastCpu = i.cpu || null;
-		/* 每簇一条 cur/max 频率条 */
 		M.v('freqs').innerHTML = ((i.cpu && i.cpu.freqs) || []).map(function(f, n) {
 			if (f.cur == null || f.max == null || !f.max) return '';
 			var w = Math.max(2, Math.round(f.cur * 100 / f.max));
@@ -793,8 +849,8 @@ return view.extend({
 		}).join('');
 
 		if (i.mem && i.mem.total_kb) {
-			var used = i.mem.total_kb - i.mem.avail_kb, pct = Math.round(used * 100 / i.mem.total_kb);
-			M.set('ram', pct + '%'); M.v('ram-bar').style.width = pct + '%';
+			var used = i.mem.total_kb - i.mem.avail_kb, pctMem = Math.round(used * 100 / i.mem.total_kb);
+			M.set('ram', pctMem + '%'); M.v('ram-bar').style.width = pctMem + '%';
 			M.set('ram-sub', '共 ' + M.fmtBytes(i.mem.total_kb * 1024) + ' · 余 ' + M.fmtBytes(i.mem.avail_kb * 1024));
 		}
 		if (i.storage && i.storage.total_kb) {
@@ -802,21 +858,21 @@ return view.extend({
 			M.set('disk', pct2 + '%'); M.v('disk-bar').style.width = pct2 + '%';
 		}
 		var p = i.power || {};
-        if (this._powerCard) {
-            var hasBattery = p.present === true || p.present === 1;
-            this._powerCard.classList.toggle('mud-kpi-link', hasBattery);
-            if (hasBattery) {
-                this._powerCard.href = this._powerCardUrl;
-                this._powerCard.title = M.translate('电池与电量');
-                this._powerCard.removeAttribute('aria-disabled');
-                this._powerCard.removeAttribute('tabindex');
-            } else {
-                this._powerCard.removeAttribute('href');
-                this._powerCard.removeAttribute('title');
-                this._powerCard.setAttribute('aria-disabled', 'true');
-                this._powerCard.setAttribute('tabindex', '-1');
-            }
-        }
+		if (this._powerCard) {
+			var hasBattery = (p.present === true || p.present === 1) && p.history_ready !== false;
+			this._powerCard.classList.toggle('mud-kpi-link', hasBattery);
+			if (hasBattery) {
+				this._powerCard.href = this._powerCardUrl;
+				this._powerCard.title = M.translate('电池与电量');
+				this._powerCard.removeAttribute('aria-disabled');
+				this._powerCard.removeAttribute('tabindex');
+			} else {
+				this._powerCard.removeAttribute('href');
+				this._powerCard.removeAttribute('title');
+				this._powerCard.setAttribute('aria-disabled', 'true');
+				this._powerCard.setAttribute('tabindex', '-1');
+			}
+		}
 		var batteryPct = p.present && typeof p.capacity === 'number' && Number.isFinite(p.capacity)
 			? Math.max(0, Math.min(100, p.capacity)) : null;
 		M.v('batt-meter').hidden = batteryPct == null;
@@ -831,23 +887,25 @@ return view.extend({
 		M.set('model', i.model || '--');
 		M.set('fwos', i.fw || '--');
 		M.set('modem', (i.modem && i.modem.alive ? '在线' : '无应答') + (i.modem && i.modem.atd ? '' : ' · QMI 桥接未连接'));
-		var boot = i.boot || {}, notice = M.v('boot-notice'), setDefault = M.v('btn-default');
-		if (notice) {
-			notice.hidden = boot.temporary !== true;
-			notice.style.display = notice.hidden ? 'none' : 'flex';
-		}
-		if (setDefault) {
-			setDefault.disabled = !boot.can_set_default || !!this._quickPending;
-			setDefault.title = boot.can_set_default ? '' : M.translate('当前启动镜像不支持设置默认启动');
-		}
 
 		var b;
-		b = M.v('btn-data'); b.className = 'mud-btn' + (w.up ? ' on' : ''); b.textContent = '数据连接';
-		b = M.v('btn-radio'); b.className = 'mud-btn' + (c && c.cfun === 1 ? ' on' : ''); b.textContent = '蜂窝射频';
-		b = M.v('btn-wifi'); b.classList.toggle('on', !!wf.up);
-		if (!this._wifiBusy) b.textContent = 'Wi-Fi 热点';
-		b.disabled = !!this._wifiBusy || wf.available === 0 || !!wf.pending;
-		b.title = M.translate(wf.error || (wf.pending ? '热点正在应用配置，请稍后重试' : ''));
+		b = M.v('btn-data');
+		if (b && !b.classList.contains('busy')) {
+			b.className = 'mud-btn' + (w.up ? ' on' : '');
+			b.textContent = '数据连接';
+		}
+		b = M.v('btn-radio');
+		if (b && !b.classList.contains('busy')) {
+			b.className = 'mud-btn' + (c && c.cfun === 1 ? ' on' : '');
+			b.textContent = '蜂窝射频';
+		}
+		b = M.v('btn-wifi');
+		if (b) {
+			b.classList.toggle('on', !!wf.up);
+			if (!this._wifiBusy && !b.classList.contains('busy')) b.textContent = 'Wi-Fi 热点';
+			b.disabled = !!this._wifiBusy || wf.available === 0 || !!wf.pending;
+			b.title = M.translate(wf.error || (wf.pending ? '热点正在应用配置，请稍后重试' : ''));
+		}
 		M.localize(this._root);
 	}
 });

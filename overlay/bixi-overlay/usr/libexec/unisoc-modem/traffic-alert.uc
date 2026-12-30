@@ -48,32 +48,38 @@ export function active_slot() {
     return value in ['0','1']?int(value):null;
 };
 
+function parse_flags(fl) {
+    if (!fl) return null;
+    if (whole(fl, /^0[xX][0-9a-fA-F]+$/)) return int(fl, 16);
+    if (whole(fl, /^[0-9]+$/)) return int(fl, 10);
+    return null;
+}
+
 function wan_status(iface,slot) {
     const NET=getenv('MU300_TRAFFIC_SYS') || '/sys/class/net';
     const WAN_JSON=getenv('MU300_WAN_JSON') || '/tmp/unisoc-modem/wan.json';
     let wan={};
     try { wan=json(fs.readfile(WAN_JSON) || '{}') || {}; } catch(e) {}
     let cfg=uci.cursor(), dev='', devslot=slot in [0,1] ? ''+slot : '0';
-    for (let cand in [wan.iface, cfg.get('unisoc_modem','main','sim'+devslot+'_device'), cfg.get('unisoc_modem','main','data_device'), 'rmnet_data'+devslot]) {
+    let def_rmnet=(type(wan.default_iface)=='string' && match(wan.default_iface,/^rmnet_data/))?wan.default_iface:null;
+    for (let cand in [wan.iface, def_rmnet, cfg.get('unisoc_modem','main','sim'+devslot+'_device'), cfg.get('unisoc_modem','main','data_device'), 'rmnet_data'+devslot]) {
         if (type(cand)=='string' && cand && cand!='wan' && whole(cand,/^[a-zA-Z0-9_.:-]{1,15}$/) && fs.stat(NET+'/'+cand)) { dev=cand; break; }
     }
     let link_up=false;
     if (dev) {
-        let fl=trim(fs.readfile(NET+'/'+dev+'/flags') || '');
-        if (fl) {
-            let v=int(fl);
-            if (v!=null) link_up=(v & 1)!=0;
-        }
+        let v=parse_flags(trim(fs.readfile(NET+'/'+dev+'/flags') || ''));
+        if (v!=null) link_up=(v & 1)!=0;
         if (!link_up) {
             let oper=trim(fs.readfile(NET+'/'+dev+'/operstate') || '');
             let carrier=trim(fs.readfile(NET+'/'+dev+'/carrier') || '');
-            link_up=(oper=='up' || carrier=='1');
+            link_up=(oper=='up' || oper=='unknown' || carrier=='1');
         }
     }
     if (wan.data_enabled===false || wan.data_state=='disabled') link_up=false;
     else if (wan.data_state=='connected' || wan.up===true) link_up=true;
     let up=!!link_up && wan.data_enabled!==false;
-    return {up:up, pending:false, autostart:up, l3_device:dev, device:dev};
+    let autostart=(wan.data_enabled!==false && wan.data_state!='disabled');
+    return {up:up, pending:false, autostart:autostart, l3_device:dev, device:dev};
 }
 
 export function attach(bus,name,status,active) {

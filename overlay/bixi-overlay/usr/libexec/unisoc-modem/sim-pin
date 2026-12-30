@@ -1,12 +1,18 @@
 #!/usr/bin/ucode
 // Native QMI UIM (0x0B) SIM PIN/PUK status, unlock, enable/disable & change adapter.
-import * as fs from 'fs';
+'use strict';
 
-const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
+import * as fs from 'fs';
+import * as socket from 'socket';
+
+function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : null; }
+
+const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
+const MAX_RESP_BYTES = 262144;
 const method = ARGV[0] || 'sim_pin_get';
 
 let args = {};
-try { args = json(fs.readfile('/dev/stdin') || '{}'); } catch (e) { args = {}; }
+try { args = json(fs.stdin.read(8192) || '{}'); } catch (e) { args = {}; }
 if (type(args) != 'object') args = {};
 
 if (!(args.slot in ['0', '1', 0, 1])) {
@@ -16,12 +22,29 @@ if (!(args.slot in ['0', '1', 0, 1])) {
 const slot = +args.slot;
 
 function call_bridge(payload, timeout_ms) {
-    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 15000) + " 2>/dev/null";
-    let p = fs.popen(cmd, 'r');
-    if (!p) return null;
-    let out = p.read('all') || '';
-    p.close();
-    try { return json(trim(out)); } catch (e) { return null; }
+    let ms = timeout_ms || 15000;
+    let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, ms);
+    if (!peer) return null;
+    try {
+        let tv = [int(ms / 1000), (ms % 1000) * 1000];
+        peer.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv);
+        peer.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv);
+    } catch (e) {}
+    let wire = sprintf('%J\n', payload);
+    if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
+        peer.close();
+        return null;
+    }
+    let buf = '';
+    while (length(buf) < MAX_RESP_BYTES) {
+        let chunk = peer.recv(16384);
+        if (chunk == null || !length(chunk)) break;
+        buf += chunk;
+        let nl = index(buf, '\n');
+        if (nl >= 0) { buf = substr(buf, 0, nl); break; }
+    }
+    peer.close();
+    try { return json(trim(buf)); } catch (e) { return null; }
 }
 
 if (method == 'sim_pin_get') {
@@ -37,7 +60,7 @@ if (method == 'sim_pin_get') {
     } else if (reg?.state == 'locked') {
         print('{"ok":1,"state":"SIM PIN","enabled":true,"retries":{}}\n');
     } else if (reg?.state == 'absent') {
-        print('{"ok":0,"error":"未检测到 SIM 卡"}\n');
+        print('{"ok":1,"state":"ABSENT","enabled":null,"retries":{}}\n');
     } else {
         print(sprintf('%J\n', { ok: 0, error: r?.error || '正在等待调制解调器同步卡状态' }));
     }
@@ -47,8 +70,8 @@ if (method == 'sim_pin_get') {
 if (method == 'sim_pin_unlock') {
     let kind = '' + (args.kind || 'SIM PIN');
     if (kind == 'SIM PUK') {
-        if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,16}$/) ||
-            type(args.new_pin) != 'string' || !match(args.new_pin, /^[0-9]{4,8}$/)) {
+        if (type(args.pin) != 'string' || !whole(args.pin, /^[0-9]{4,16}$/) ||
+            type(args.new_pin) != 'string' || !whole(args.new_pin, /^[0-9]{4,8}$/)) {
             print('{"ok":0,"error":"PUK 码（4–16 位）或新 PIN 码（4–8 位）格式无效"}\n');
             exit(0);
         }
@@ -56,7 +79,7 @@ if (method == 'sim_pin_unlock') {
         print(sprintf('%J\n', (type(r) == 'object' && r.ok) ? r : { ok: 0, error: r?.error || 'PUK 解锁失败' }));
         exit(0);
     }
-    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
+    if (type(args.pin) != 'string' || !whole(args.pin, /^[0-9]{4,8}$/)) {
         print('{"ok":0,"error":"PIN 码须为 4–8 位数字"}\n');
         exit(0);
     }
@@ -66,7 +89,7 @@ if (method == 'sim_pin_unlock') {
 }
 
 if (method == 'sim_pin_set') {
-    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
+    if (type(args.pin) != 'string' || !whole(args.pin, /^[0-9]{4,8}$/)) {
         print('{"ok":0,"error":"PIN 码须为 4–8 位数字"}\n');
         exit(0);
     }
@@ -77,8 +100,8 @@ if (method == 'sim_pin_set') {
 }
 
 if (method == 'sim_pin_change') {
-    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/) ||
-        type(args.new_pin) != 'string' || !match(args.new_pin, /^[0-9]{4,8}$/)) {
+    if (type(args.pin) != 'string' || !whole(args.pin, /^[0-9]{4,8}$/) ||
+        type(args.new_pin) != 'string' || !whole(args.new_pin, /^[0-9]{4,8}$/)) {
         print('{"ok":0,"error":"旧 PIN 与新 PIN 均须为 4–8 位数字"}\n');
         exit(0);
     }

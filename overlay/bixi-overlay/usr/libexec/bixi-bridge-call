@@ -11,8 +11,8 @@ const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.so
 const MAX_RESP_BYTES = 524288;
 
 let raw_req = ARGV[0];
-if (!raw_req) {
-    raw_req = trim(fs.readfile('/dev/stdin') || '');
+if (!raw_req || raw_req == '-') {
+    raw_req = trim(fs.stdin.read(524288) || '');
 }
 if (!raw_req) {
     print('{"ok":false,"error":"empty request"}\n');

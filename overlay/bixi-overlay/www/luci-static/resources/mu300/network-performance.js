@@ -78,7 +78,9 @@ return baseclass.extend({mount:function(root) {
  function paint(s) {
   state=s;current.textContent=s.current || '--';qdisc.textContent=s.qdisc || '--';select.replaceChildren();
   const def=node('option');def.value='default';def.textContent=t('系统默认')+' ('+((s.defaults || {}).algorithm || '--').toUpperCase()+')';select.append(def);
-  ['cubic','bbr'].forEach(v=>{if((s.available || []).includes(v)){const o=node('option');o.value=v;o.textContent=v.toUpperCase();select.append(o);}});
+  const avail=Array.isArray(s.available)?s.available:[];
+  const ordered=['bbr','cubic'].filter(v=>avail.includes(v)).concat(avail.filter(v=>v!=='bbr'&&v!=='cubic'));
+  ordered.forEach(v=>{const o=node('option');o.value=v;o.textContent=v.toUpperCase();select.append(o);});
   select.value=Array.from(select.options).some(o=>o.value===s.selection)?s.selection:'default';disable();
  }
  async function reload() {

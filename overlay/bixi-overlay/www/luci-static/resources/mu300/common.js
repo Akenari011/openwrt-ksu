@@ -57,21 +57,24 @@ function scopedRpc(options, bindView) {
     };
 }
 var simInfo=null;
-var rpcSimGet = rpc.declare({ object: 'mu300dash', method: 'sim_get', expect: { '': {} } });
+var rpcSimGet = rpc.declare({ object: 'mu300dash', method: 'sim_get', nobatch: true, expect: { '': {} } });
 var simRequest=null;
 function callSimGet() {
     if(simRequest)return simRequest;
     simRequest=rpcSimGet().then(function(info){
+        if(!info || (info.ok == null && info.slots == null && info.actual_sim == null && info.saved_sim == null)) {
+            return simInfo || info || {};
+        }
         simInfo=info;
         var current=info.actual_sim, saved=info.saved_sim;
         if(current===0 || current===1 || current==='0' || current==='1')dataSlot=String(current);
         else if(saved===0 || saved===1 || saved==='0' || saved==='1')dataSlot=String(saved);
         else if(info.slots===1)dataSlot='0';
-        else dataSlot=null;
+        else if(dataSlot==null)dataSlot='0';
         if(viewChoice()!=='auto' && !slotSupported(viewChoice(),info))selectViewedSlot('auto');
         if(simSelectorUpdate)simSelectorUpdate(info);
         return info;
-    },function(error){simInfo=null;throw error;})
+    },function(error){throw error;})
         .finally(function(){simRequest=null;});
     return simRequest;
 }
@@ -214,6 +217,10 @@ var callUsbNetAdd = rpc.declare({ object: 'mu300dash', method: 'usb_net_add', pa
  * standalone package works in any OpenWrt buildroot without po2lmo or extra
  * language packages. Chinese remains the source/fallback language. */
 var DASH_I18N = {
+    "仅 5G SA": ["5G SA only", "Yalnızca 5G SA"],
+    "接入点已删除": ["Access point deleted", "Erişim noktası silindi"],
+    "无线热点": ["Wi-Fi Hotspot", "Wi-Fi Erişim Noktası"],
+    "硬件 IPA": ["Hardware IPA", "Donanım IPA"],
     "启动方式": ["Boot mode", "Başlatma modu"],
     "永久启动 OpenWrt": ["Boot OpenWrt by default", "OpenWrt varsayılan başlatma"],
     "当前为永久启动 OpenWrt": ["OpenWrt is the default boot system", "OpenWrt varsayılan başlatma sistemi"],
@@ -1724,9 +1731,13 @@ function fmtBatterySummary(power) {
 	var current = typeof p.ua === 'number' && Number.isFinite(p.ua) ? p.ua : null;
 	var voltage = typeof p.volt === 'number' && Number.isFinite(p.volt) && p.volt > 0 ? p.volt : null;
 	var amps = current == null ? null : Math.abs(current) / 1000000;
-	// Net battery current determines direction even while connected to USB.
-	var state = current > 0 ? '充电' : current < 0 ? '放电' :
-		({ Charging: '充电', Discharging: '放电', Full: '已充满', 'Not charging': '未充电' }[p.status] || '未知');
+	// Full / Not charging with tiny trickle current (<50mA) should show its true status instead of jitter.
+	var state;
+	if (p.status === 'Full' && (current == null || Math.abs(current) < 50000)) state = '已充满';
+	else if (p.status === 'Not charging' && (current == null || Math.abs(current) < 20000)) state = '未充电';
+	else if (current != null && current > 0) state = '充电';
+	else if (current != null && current < 0) state = '放电';
+	else state = ({ Charging: '充电', Discharging: '放电', Full: '已充满', 'Not charging': '未充电' }[p.status] || '未知');
 	var watts = amps != null && voltage != null ? (amps * voltage).toFixed(1) : '--';
 	var amperes = amps == null ? '--' : amps.toFixed(amps > 0 && amps < 0.01 ? 3 : 2);
 	var source = p.usb === true || p.usb === 1 ? 'USB供电' :
@@ -2189,6 +2200,7 @@ function dialog(opts) {
 			resolve(r);
 		};
 		var onKey = function(ev) {
+			if (ev.isComposing || ev.keyCode === 229) return;
 			if (ev.key == 'Escape') { ev.preventDefault(); done(withCancel ? false : true); }
 			else if (ev.key == 'Enter') { ev.preventDefault(); done(!(withCancel && document.activeElement === btns[0])); }
 		};
@@ -2244,10 +2256,10 @@ function watchSms() {
 		Promise.resolve(callSmsHead()).then(function(head) {
 			if (!head || head.error) throw new Error(head && head.error || 'Unable to read SMS state');
 			if (Number(selectedSlot()) !== slot) return null;
-			if (head.adapter === true) return callSmsList(1);
+			if (head.adapter === true) return callSmsList('1');
 			var signature = JSON.stringify(head);
 			if (smsWatch.heads[slot] === signature) return null;
-			return callSmsList(1).then(function(list) { smsWatch.heads[slot] = signature; return list; });
+			return callSmsList('1').then(function(list) { smsWatch.heads[slot] = signature; return list; });
 		}).then(function(r) {
 			if (!r) return;
 			r = r || {};

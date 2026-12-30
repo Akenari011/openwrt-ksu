@@ -60,7 +60,7 @@
   .card h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--muted); font-weight: 600; }
   .kv { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dashed var(--border); font-size: 13px; gap: 8px; }
   .kv:last-child { border-bottom: none; }
-  .kv .k { color: var(--muted); }
+  .kv .k { color: var(--muted); flex-shrink: 0; }
   .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; word-break: break-all; }
   .btns { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
   .btns.one { grid-template-columns: 1fr; }
@@ -107,8 +107,22 @@
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: #111827; color: #fff; padding: 8px 16px; border-radius: 999px;
     font-size: 12px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 99;
+    max-width: 90vw; text-align: center;
   }
   .toast.show { opacity: .95; }
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.55); z-index: 200;
+    display: none; align-items: center; justify-content: center; padding: 20px;
+  }
+  .modal-mask.show { display: flex; }
+  .modal-box {
+    background: var(--card); color: var(--text); border: 1px solid var(--border);
+    border-radius: 14px; max-width: 380px; width: 100%; padding: 18px;
+    box-shadow: 0 18px 48px rgba(0,0,0,.35);
+  }
+  .modal-box h3 { margin: 0 0 8px; font-size: 16px; }
+  .modal-box p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.55; white-space: pre-wrap; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 </style>
 </head>
 <body>
@@ -129,27 +143,28 @@
     <div class="kv"><span class="k">本机后台地址</span><span class="v" id="vLocalUrl">—</span></div>
     <div class="kv"><span class="k">热点局域网地址</span><span class="v" id="vLanUrl">—</span></div>
 
-    <div class="btns" id="openActions">
-      <button class="primary" id="btnOpenBrowser" onclick="openInBrowser()">浏览器打开 LuCI</button>
-      <button id="btnOpenHere" onclick="openHere()">当前页直进 LuCI</button>
+    <div class="btns three" id="openActions">
+      <button class="primary" id="btnOpenBrowser" onclick="openInBrowser()">浏览器打开</button>
+      <button id="btnOpenHere" onclick="openHere()">当前页直进</button>
+      <button id="btnCopyUrl" onclick="copyUrl()">复制地址</button>
     </div>
     <div class="btns three">
-      <button onclick="runCtrl('start')">启动</button>
-      <button onclick="runCtrl('restart')">重启</button>
-      <button class="danger" onclick="runCtrl('stop')">停止</button>
+      <button id="btnStart" onclick="runCtrl('start')">启动</button>
+      <button id="btnRestart" onclick="runCtrl('restart')">重启</button>
+      <button class="danger" id="btnStop" onclick="runCtrl('stop')">停止</button>
     </div>
   </div>
 
   <div class="card" id="bootstrapCard">
     <h2>容器部署与升级</h2>
     <div class="tip" id="bootstrapTip">
-      首次使用需一键拉取并验真 OpenWrt 25.12.7 ARM64 官方 RootFS（约 4 MB），原生安装 LuCI / ucode / Aurora 1.4.0 并叠加完整高通 QMI 桥接与仪表盘（保留 apk 装插件能力，全程不改系统分区、不影响硬件三绿）。
+      首次使用需一键拉取并验真 OpenWrt 25.12.7 ARM64 官方 RootFS（约 4 MB），原生安装 LuCI / ucode / Aurora 1.4.0 并叠加完整高通 QMI 桥接与仪表盘（独立后台会话运行，切换 App 不会被系统冻结，全程不改系统分区、不影响硬件三绿）。
     </div>
     <div class="btns">
       <button class="ok" id="btnBootstrap" onclick="startBootstrap(false)">一键初始化 / 就地更新</button>
       <button class="danger" id="btnBootstrapFresh" onclick="startBootstrap(true)">全新重装 RootFS</button>
     </div>
-    <pre class="log" id="logBox" style="display:none;"></pre>
+    <pre class="log" id="bootstrapLogBox" style="display:none;"></pre>
   </div>
 
   <div class="card">
@@ -160,7 +175,7 @@
         <div class="sub">开启个人热点时自动同步绑定热点网关 IP，供连接热点的设备访问（永不监听公网蜂窝口）</div>
       </div>
       <label class="switch">
-        <input type="checkbox" id="swLan" onchange="saveSettings()">
+        <input type="checkbox" id="swLan" onchange="saveSettings('toggle')">
         <span class="slider"></span>
       </label>
     </div>
@@ -173,7 +188,7 @@
         <div class="sub">手机开机解锁后自动后台拉起 OpenWrt 与桥接服务</div>
       </div>
       <label class="switch">
-        <input type="checkbox" id="swAuto" onchange="saveSettings()">
+        <input type="checkbox" id="swAuto" onchange="saveSettings('toggle')">
         <span class="slider"></span>
       </label>
     </div>
@@ -184,7 +199,7 @@
       </div>
       <div style="display:flex;gap:6px;align-items:center;">
         <input type="number" id="inPort" min="1024" max="65535" value="8080">
-        <button onclick="saveSettings()">保存</button>
+        <button id="btnSavePort" onclick="saveSettings('port')">保存</button>
       </div>
     </div>
   </div>
@@ -195,8 +210,20 @@
       <button onclick="loadLogs('container.log')">查看容器日志</button>
       <button onclick="loadLogs('daemon.log')">查看桥接日志</button>
     </div>
+    <pre class="log" id="serviceLogBox" style="display:none;"></pre>
     <div class="tip">
       安装自定义 OpenWrt 软件包：在 Root 终端执行 <code>/data/adb/bixi_openwrt/bin/bixi-owrtd shell</code> 进入容器后直接 <code>apk add &lt;包名&gt;</code>，或直接在 LuCI「系统 → 软件包」安装。
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask" id="confirmModal" role="dialog" aria-modal="true">
+  <div class="modal-box">
+    <h3 id="confirmTitle">确认操作</h3>
+    <p id="confirmMsg"></p>
+    <div class="modal-actions">
+      <button id="confirmCancel">取消</button>
+      <button id="confirmOk" class="primary">确定</button>
     </div>
   </div>
 </div>
@@ -208,13 +235,39 @@ const BIN = '/data/adb/bixi_openwrt/bin/bixi-owrtd';
 const RUN = '/data/adb/bixi_openwrt/run';
 let gState = null;
 let gPollTimer = null;
+let gCtrlBusy = false;
+let gSaving = false;
+let gLastBootstrapRunId = '';
 
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function uiConfirm(title, message, danger, okText) {
+  return new Promise((resolve) => {
+    const mask = document.getElementById('confirmModal');
+    const okBtn = document.getElementById('confirmOk');
+    const cancelBtn = document.getElementById('confirmCancel');
+    document.getElementById('confirmTitle').textContent = title || '确认操作';
+    document.getElementById('confirmMsg').textContent = message || '';
+    okBtn.textContent = okText || '确定';
+    okBtn.className = danger ? 'danger' : 'primary';
+    const done = (v) => {
+      mask.classList.remove('show');
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      mask.onclick = null;
+      resolve(v);
+    };
+    okBtn.onclick = () => done(true);
+    cancelBtn.onclick = () => done(false);
+    mask.onclick = (ev) => { if (ev.target === mask) done(false); };
+    mask.classList.add('show');
+  });
 }
 
 function ksuExec(cmd) {
@@ -237,85 +290,108 @@ function ksuExec(cmd) {
   });
 }
 
+function setCtrlButtons(installed, bootstrapping) {
+  const canOperate = !!installed && !bootstrapping && !gCtrlBusy;
+  document.getElementById('btnStart').disabled = !canOperate;
+  document.getElementById('btnRestart').disabled = !canOperate;
+  document.getElementById('btnStop').disabled = !canOperate;
+}
+
 function startLogWatcher() {
   if (gPollTimer) return;
-  const logBox = document.getElementById('logBox');
+  const logBox = document.getElementById('bootstrapLogBox');
   logBox.style.display = 'block';
   gPollTimer = setInterval(async () => {
+    if (document.hidden) return;
     try {
-      const r = await ksuExec('tail -n 60 ' + RUN + '/bootstrap.log 2>/dev/null; echo "---RC---"; cat ' + RUN + '/bootstrap.done 2>/dev/null || true');
-      const parts = (r.stdout || '').split('---RC---');
-      logBox.textContent = (parts[0] || '').trim() || '等待输出...';
+      const [logRes, stRes] = await Promise.all([
+        ksuExec('tail -n 80 ' + RUN + '/bootstrap.log 2>/dev/null || true'),
+        ksuExec(BIN + ' status-json')
+      ]);
+      logBox.textContent = (logRes.stdout || '').trim() || '等待后台初始化输出...';
       logBox.scrollTop = logBox.scrollHeight;
-      const rc = (parts[1] || '').trim();
-      if (rc !== '') {
-        clearInterval(gPollTimer);
-        gPollTimer = null;
-        document.getElementById('btnBootstrap').disabled = false;
-        document.getElementById('btnBootstrapFresh').disabled = false;
-        if (rc === '0') {
-          toast('初始化完成！点击上方打开 LuCI');
-        } else {
-          toast('初始化失败 (exit ' + rc + ')，请查看日志');
+      if (stRes.errno === 0 && stRes.stdout) {
+        const st = JSON.parse(stRes.stdout);
+        applyState(st, true);
+        const bs = st.bootstrap_status || {};
+        if (!st.bootstrapping && (bs.state === 'done' || bs.state === 'failed' || !bs.state)) {
+          clearInterval(gPollTimer);
+          gPollTimer = null;
+          document.getElementById('btnBootstrap').disabled = false;
+          document.getElementById('btnBootstrapFresh').disabled = false;
+          if (bs.state === 'done' || (bs.exit_code === 0 && st.installed)) {
+            toast('初始化完成！点击上方打开 LuCI');
+          } else if (bs.state === 'failed') {
+            toast('初始化失败 (exit ' + (bs.exit_code != null ? bs.exit_code : '?') + ')，请查看上方日志');
+          }
+          refreshStatus();
         }
-        refreshStatus();
       }
     } catch (_) {}
   }, 1500);
 }
 
-async function refreshStatus() {
-  try {
-    const res = await ksuExec(BIN + ' status-json');
-    if (res.errno !== 0) throw new Error(res.stderr || 'status-json failed');
-    const st = JSON.parse(res.stdout);
-    gState = st;
-
-    const badge = document.getElementById('statusBadge');
-    const isBootstrapping = !!st.bootstrapping;
-    if (isBootstrapping) {
-      badge.className = 'badge warn';
-      badge.textContent = '初始化中...';
-      document.getElementById('btnBootstrap').disabled = true;
-      document.getElementById('btnBootstrapFresh').disabled = true;
-      startLogWatcher();
-    } else {
-      if (!gPollTimer) {
-        document.getElementById('btnBootstrap').disabled = false;
-        document.getElementById('btnBootstrapFresh').disabled = false;
-      }
-      if (!st.installed) {
-        badge.className = 'badge warn';
-        badge.textContent = '待初始化';
-      } else if (st.container_running && st.bridge_ready) {
-        badge.className = 'badge ok';
-        badge.textContent = '运行中 :' + st.port;
-      } else {
-        badge.className = 'badge err';
-        badge.textContent = '已停止';
-      }
+function applyState(st, fromWatcher) {
+  gState = st;
+  const badge = document.getElementById('statusBadge');
+  const isBootstrapping = !!st.bootstrapping;
+  if (isBootstrapping) {
+    badge.className = 'badge warn';
+    badge.textContent = '初始化中...';
+    document.getElementById('btnBootstrap').disabled = true;
+    document.getElementById('btnBootstrapFresh').disabled = true;
+    if (!fromWatcher) startLogWatcher();
+  } else {
+    if (!gPollTimer) {
+      document.getElementById('btnBootstrap').disabled = false;
+      document.getElementById('btnBootstrapFresh').disabled = false;
     }
+    if (!st.installed) {
+      badge.className = 'badge warn';
+      badge.textContent = '待初始化';
+    } else if (st.container_running && st.bridge_ready) {
+      badge.className = 'badge ok';
+      badge.textContent = '运行中 :' + st.port;
+    } else {
+      badge.className = 'badge err';
+      badge.textContent = '已停止';
+    }
+  }
 
-    document.getElementById('vInstalled').textContent = st.installed ? ('已就绪 (OpenWrt ' + st.owrt_version + ')') : (isBootstrapping ? '正在部署...' : '尚未部署');
-    document.getElementById('vDaemon').textContent = (st.daemon_running ? '在线 PID ' + st.daemon_pid : '离线') + (st.bridge_ready ? ' · Socket OK' : '');
-    document.getElementById('vContainer').textContent = st.container_running ? ('运行中 PID ' + st.container_pid) : '未运行';
-    document.getElementById('vLocalUrl').textContent = st.local_url || '—';
-    document.getElementById('vLanUrl').textContent = st.lan_url ? (st.lan_url + ' (' + st.hotspot_iface + ')') : (st.listen_lan ? '热点开启后自动绑定' : '已关闭');
+  document.getElementById('vInstalled').textContent = st.installed ? ('已就绪 (OpenWrt ' + st.owrt_version + ')') : (isBootstrapping ? '正在部署...' : '尚未部署');
+  document.getElementById('vDaemon').textContent = (st.daemon_running ? '在线 PID ' + st.daemon_pid : '离线') + (st.bridge_ready ? ' · Socket OK' : '');
+  document.getElementById('vContainer').textContent = st.container_running ? ('运行中 PID ' + st.container_pid) : '未运行';
+  document.getElementById('vLocalUrl').textContent = st.local_url || '—';
+  document.getElementById('vLanUrl').textContent = st.lan_url ? (st.lan_url + ' (' + st.hotspot_iface + ')') : (st.listen_lan ? '热点开启后自动绑定' : '已关闭');
 
+  if (!gSaving) {
     document.getElementById('swLan').checked = !!st.listen_lan;
     document.getElementById('swAuto').checked = !!st.auto_start;
     const inPort = document.getElementById('inPort');
     if (document.activeElement !== inPort) {
       inPort.value = st.port || 8080;
     }
+  }
 
-    const warnBanner = document.getElementById('pwdWarnBanner');
-    if (warnBanner) {
-      warnBanner.style.display = (st.installed && st.listen_lan && st.root_password_empty) ? 'block' : 'none';
-    }
+  const warnBanner = document.getElementById('pwdWarnBanner');
+  if (warnBanner) {
+    warnBanner.style.display = (st.installed && st.listen_lan && st.root_password_empty) ? 'block' : 'none';
+  }
 
-    document.getElementById('btnOpenBrowser').disabled = !(st.installed && st.container_running);
-    document.getElementById('btnOpenHere').disabled = !(st.installed && st.container_running);
+  const canOpen = !!(st.installed && st.container_running);
+  document.getElementById('btnOpenBrowser').disabled = !canOpen;
+  document.getElementById('btnOpenHere').disabled = !canOpen;
+  document.getElementById('btnCopyUrl').disabled = !(st.local_url || st.lan_url);
+  setCtrlButtons(st.installed, isBootstrapping);
+}
+
+async function refreshStatus() {
+  if (document.hidden) return;
+  try {
+    const res = await ksuExec(BIN + ' status-json');
+    if (res.errno !== 0) throw new Error(res.stderr || 'status-json failed');
+    const st = JSON.parse(res.stdout);
+    applyState(st, false);
   } catch (e) {
     document.getElementById('statusBadge').className = 'badge err';
     document.getElementById('statusBadge').textContent = '异常';
@@ -326,14 +402,14 @@ async function refreshStatus() {
 async function openInBrowser() {
   const url = (gState && gState.local_url) || 'http://127.0.0.1:8080';
   try {
-    const res = await ksuExec('LD_LIBRARY_PATH= /system/bin/am start -a android.intent.action.VIEW -d "' + url + '"');
+    const res = await ksuExec('LD_LIBRARY_PATH= /system/bin/am start --user 0 -a android.intent.action.VIEW -d "' + url + '"');
     if (res && res.errno === 0) {
       toast('已拉起系统浏览器打开 ' + url);
     } else {
-      window.location.href = url;
+      toast('未能拉起外部浏览器，可点击「复制地址」或「当前页直进」');
     }
   } catch (e) {
-    window.location.href = url;
+    toast('未能拉起外部浏览器，可点击「复制地址」或「当前页直进」');
   }
 }
 
@@ -342,48 +418,104 @@ function openHere() {
   window.location.href = url;
 }
 
-async function runCtrl(op) {
-  toast('正在执行 ' + op + ' ...');
+async function copyUrl() {
+  const url = (gState && (gState.local_url || gState.lan_url)) || 'http://127.0.0.1:8080';
   try {
-    const r = await ksuExec(BIN + ' ' + op);
-    if (r.errno !== 0) throw new Error(r.stderr || r.stdout);
-    toast('执行成功');
-    setTimeout(refreshStatus, 600);
-  } catch (e) {
-    toast('失败: ' + e.message);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(url);
+      toast('已复制地址：' + url);
+      return;
+    }
+  } catch (_) {}
+  const ta = document.createElement('textarea');
+  ta.value = url;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand('copy');
+    toast('已复制地址：' + url);
+  } catch (_) {
+    toast('请手动复制：' + url);
+  } finally {
+    ta.remove();
   }
 }
 
-async function saveSettings() {
-  const port = parseInt(document.getElementById('inPort').value, 10) || 8080;
-  if (port < 1024 || port > 65535) {
-    toast('端口须在 1024–65535 之间');
-    return;
+async function runCtrl(op) {
+  if (gCtrlBusy) return;
+  const labels = { start: '启动', restart: '重启', stop: '停止' };
+  const label = labels[op] || op;
+  if (op === 'stop') {
+    const ok = await uiConfirm('停止 OpenWrt 容器？', '停止后 LuCI 管理面板与短信转发等容器服务将离线，随时可在此重新启动。', true, '停止');
+    if (!ok) return;
   }
+  gCtrlBusy = true;
+  setCtrlButtons(gState && gState.installed, gState && gState.bootstrapping);
+  toast('正在执行：' + label + ' ...');
+  try {
+    const r = await ksuExec(BIN + ' ' + op);
+    if (r.errno !== 0) throw new Error(r.stderr || r.stdout || '执行失败');
+    toast('已完成：' + label);
+    setTimeout(refreshStatus, 600);
+  } catch (e) {
+    toast(label + '失败：' + e.message);
+  } finally {
+    gCtrlBusy = false;
+    setCtrlButtons(gState && gState.installed, gState && gState.bootstrapping);
+  }
+}
+
+async function saveSettings(kind) {
+  if (gSaving) return;
   const lan = document.getElementById('swLan').checked ? '1' : '0';
   const auto = document.getElementById('swAuto').checked ? '1' : '0';
+  let port = (gState && gState.port) || 8080;
+  if (kind === 'port') {
+    const raw = String(document.getElementById('inPort').value || '').trim();
+    const parsed = parseInt(raw, 10);
+    if (!/^[0-9]+$/.test(raw) || parsed < 1024 || parsed > 65535) {
+      toast('HTTP 端口须为 1024–65535 之间的整数');
+      return;
+    }
+    port = parsed;
+  }
+  gSaving = true;
+  document.getElementById('swLan').disabled = true;
+  document.getElementById('swAuto').disabled = true;
+  document.getElementById('btnSavePort').disabled = true;
   try {
     const r = await ksuExec(BIN + ' config-set --port ' + port + ' --listen-lan ' + lan + ' --auto-start ' + auto);
     if (r.errno !== 0) throw new Error(r.stderr || r.stdout);
     toast('配置已保存并应用');
-    setTimeout(refreshStatus, 800);
+    setTimeout(() => { gSaving = false; refreshStatus(); }, 700);
   } catch (e) {
+    gSaving = false;
     toast('保存失败: ' + e.message);
+    refreshStatus();
+  } finally {
+    document.getElementById('swLan').disabled = false;
+    document.getElementById('swAuto').disabled = false;
+    document.getElementById('btnSavePort').disabled = false;
   }
 }
 
 async function startBootstrap(fresh) {
-  if (fresh && !confirm('确定清空重装 OpenWrt RootFS？（会清空容器内配置和已装插件）')) return;
-  const logBox = document.getElementById('logBox');
+  if (fresh) {
+    const ok = await uiConfirm('全新重装 OpenWrt RootFS？', '此操作会清空容器内配置和通过 apk 安装的插件，再重新拉取官方镜像部署（宿主机配置不受影响）。', true, '确认重装');
+    if (!ok) return;
+  }
+  const logBox = document.getElementById('bootstrapLogBox');
   logBox.style.display = 'block';
-  logBox.textContent = '正在后台启动初始化任务，请保持联网...\n';
+  logBox.textContent = '正在以独立后台会话启动初始化任务，请保持联网...\n';
   document.getElementById('btnBootstrap').disabled = true;
   document.getElementById('btnBootstrapFresh').disabled = true;
 
-  const flag = fresh ? '--fresh' : '';
-  const cmd = 'mkdir -p ' + RUN + ' && rm -f ' + RUN + '/bootstrap.done && (' + BIN + ' bootstrap ' + flag + ' >' + RUN + '/bootstrap.log 2>&1; echo $? >' + RUN + '/bootstrap.done) </dev/null >/dev/null 2>&1 &';
+  const flag = fresh ? '--bg --fresh' : '--bg';
   try {
-    await ksuExec(cmd);
+    const r = await ksuExec(BIN + ' bootstrap ' + flag);
+    if (r.errno !== 0) throw new Error(r.stderr || r.stdout || '启动失败');
     startLogWatcher();
   } catch (e) {
     document.getElementById('btnBootstrap').disabled = false;
@@ -393,17 +525,21 @@ async function startBootstrap(fresh) {
 }
 
 async function loadLogs(name) {
-  const logBox = document.getElementById('logBox');
+  const logBox = document.getElementById('serviceLogBox');
   logBox.style.display = 'block';
+  logBox.textContent = '正在读取 ' + name + ' ...';
   try {
-    const r = await ksuExec('tail -n 80 ' + RUN + '/' + name + ' 2>/dev/null || echo "(暂无日志)"');
-    logBox.textContent = r.stdout || '(暂无日志)';
+    const r = await ksuExec('tail -n 100 ' + RUN + '/' + name + ' 2>/dev/null || echo "(暂无日志)"');
+    logBox.textContent = (r.stdout || '').trim() || '(暂无日志)';
     logBox.scrollTop = logBox.scrollHeight;
   } catch (e) {
     logBox.textContent = '读取日志失败: ' + e.message;
   }
 }
 
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refreshStatus();
+});
 refreshStatus();
 setInterval(refreshStatus, 6000);
 </script>

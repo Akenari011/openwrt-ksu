@@ -23,7 +23,7 @@ validate_apply() {
         0|1) return 0 ;;
         radio-0-0|radio-0-1) return 0 ;;
         radio-1-0|radio-1-1)
-            [ "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)" = 2 ] || { echo dual_sim_unavailable >&2; return 1; }
+            [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ] || [ "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)" = 2 ] || { echo dual_sim_unavailable >&2; return 1; }
             return 0
             ;;
         *) echo invalid_sim >&2; return 1 ;;
@@ -35,11 +35,26 @@ validate_apply() {
 case "${1:-}" in
     get)
         saved=$(uci -q get unisoc_modem.main.data_sim 2>/dev/null); [ "$saved" = 1 ] || saved=0
-        slots=$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null); [ "$slots" = 2 ] || slots=1
+        slots=$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)
+        if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+            slots=2
+        elif [ "$slots" != 2 ]; then
+            slots=1
+        fi
         actual=$(cat /run/mu300-data-sim-actual 2>/dev/null)
         resp=$("$BRIDGE_CALL" '{"action":"dmail_info"}' 8000 2>/dev/null) || resp=""
         dm_slot=$(printf '%s' "$resp" | jsonfilter -e '@.active_slot' 2>/dev/null)
-        case "$dm_slot" in 0|1) actual=$dm_slot ;; esac
+        case "$dm_slot" in
+            0|1)
+                actual=$dm_slot
+                mkdir -p /run 2>/dev/null || true
+                printf '%s\n' "$actual" > /run/mu300-data-sim-actual.tmp 2>/dev/null && mv -f /run/mu300-data-sim-actual.tmp /run/mu300-data-sim-actual 2>/dev/null || true
+                if [ "$saved" != "$actual" ]; then
+                    saved=$actual
+                    uci -q set unisoc_modem.main.data_sim="$actual" 2>/dev/null && uci -q commit unisoc_modem 2>/dev/null || true
+                fi
+                ;;
+        esac
         case "$actual" in 0|1) ;; *) actual=$saved ;; esac
         ready=false
         if printf '%s' "$resp" | jsonfilter -e '@.available' 2>/dev/null | grep -q '^true$'; then
@@ -47,12 +62,13 @@ case "${1:-}" in
         fi
         data_connected=false
         dm_state=$(printf '%s' "$resp" | jsonfilter -e '@.data_state' 2>/dev/null)
-        dm_en=$(printf '%s' "$resp" | jsonfilter -e '@.data_enabled' 2>/dev/null)
+        dm_en_raw=$(printf '%s' "$resp" | jsonfilter -e '@.data_enabled' 2>/dev/null)
+        case "$dm_en_raw" in true|1) dm_en=true ;; *) dm_en=false ;; esac
         if [ "$dm_state" = "connected" ] && [ "$dm_en" = "true" ]; then
             data_connected=true
         fi
         printf '{"ok":1,"ready":%s,"slots":%s,"saved_sim":%s,"actual_sim":%s,"data_connected":%s,"data_enabled":%s}\n' \
-            "$ready" "$slots" "$saved" "$actual" "$data_connected" "${dm_en:-false}"
+            "$ready" "$slots" "$saved" "$actual" "$data_connected" "$dm_en"
         ;;
     start) job_start data "${2:-}" ;;
     status) job_status "${2:-}" ;;

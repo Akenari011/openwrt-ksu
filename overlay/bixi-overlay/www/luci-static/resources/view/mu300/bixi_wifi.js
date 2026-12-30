@@ -44,6 +44,11 @@ function fmtRate(v) {
 	return (Math.round(Number(v) * 10) / 10) + ' Mbps';
 }
 
+function utf8ByteLength(s) {
+	if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(String(s || '')).length;
+	return unescape(encodeURIComponent(String(s || ''))).length;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -55,6 +60,8 @@ return view.extend({
 	render: function(results) {
 		M.injectCss();
 		M.localizeMenu();
+		var self = this;
+		this._disposed = false;
 		var initialCfg = (Array.isArray(results) ? results[0] : results) || {};
 		var initialClients = (Array.isArray(results) ? results[1] : null) || null;
 		var initialIdle = (Array.isArray(results) ? results[2] : null) || {};
@@ -86,8 +93,8 @@ return view.extend({
 .bw-modal{position:fixed;inset:0;z-index:20000;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:20px}
 .bw-modal[hidden]{display:none}
 .bw-modal-card{max-width:420px;width:100%;padding:22px;border-radius:14px;background:var(--surface,var(--background,#fff));color:var(--text,var(--text-color,#222));box-shadow:0 16px 48px rgba(0,0,0,.35);text-align:center}
-.bw-modal-card img{display:block;width:280px;height:280px;max-width:100%;margin:14px auto;image-rendering:pixelated;background:#fff;padding:8px;border-radius:8px}
-.bw-qr-text{word-break:break-all;white-space:pre-wrap;font-size:.78rem;padding:10px;background:rgba(127,127,127,.12);border-radius:8px;user-select:all}
+.bw-modal-card img{display:block;width:240px;height:240px;max-width:100%;margin:14px auto;image-rendering:pixelated;background:#fff;padding:10px;border-radius:10px}
+.bw-qr-text{word-break:break-all;white-space:pre-wrap;font-size:.78rem;padding:10px;background:rgba(127,127,127,.12);border-radius:8px;user-select:all;margin-top:10px}
 @media(max-width:900px){.bw-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.bw-grid{grid-template-columns:1fr}}
 </style>
@@ -99,11 +106,11 @@ return view.extend({
  <div class="bw-stat-grid">
   <div class="bw-stat"><div class="bw-stat-k">SSID</div><div class="bw-stat-v" id="bw-s-ssid">--</div></div>
   <div class="bw-stat"><div class="bw-stat-k">信道 / 频宽 / 频段</div><div class="bw-stat-v" id="bw-s-chan">--</div></div>
-  <div class="bw-stat"><div class="bw-stat-k">当前发射功率</div><div class="bw-stat-v" id="bw-s-txpower">--</div></div>
+  <div class="bw-stat"><div class="bw-stat-k">实测发射功率</div><div class="bw-stat-v" id="bw-s-txpower">--</div></div>
   <div class="bw-stat"><div class="bw-stat-k">已连客户端</div><div class="bw-stat-v" id="bw-s-clients">--</div></div>
  </div>
  <div class="mud-r"><span class="mud-k">运行频率 / 国家码</span><span class="mud-v" id="bw-s-freq">--</span></div>
- <div class="mud-r"><span class="mud-k">无线标准 / 加密</span><span class="mud-v" id="bw-s-proto">--</span></div>
+ <div class="mud-r"><span class="mud-k">当前代际标准 / 加密</span><span class="mud-v" id="bw-s-proto">--</span></div>
 </section>
 
 <section class="mud-card" style="margin-top:16px">
@@ -111,27 +118,26 @@ return view.extend({
  <label class="bw-toggle"><input type="checkbox" id="bw-enabled"> 启用无线热点</label>
  <div class="bw-grid">
   <div>
-   <div class="bw-field"><label for="bw-ssid">热点名称 (SSID)</label><input id="bw-ssid" maxlength="32" autocomplete="off"></div>
+   <div class="bw-field"><label for="bw-ssid">热点名称 (SSID，最多 32 字节)</label><input id="bw-ssid" maxlength="32" autocomplete="off"></div>
    <div class="bw-field"><label for="bw-pass">热点密码（留空保持当前密码）</label>
     <div class="bw-pw"><input id="bw-pass" type="password" maxlength="63" placeholder="留空保持当前密码" autocomplete="new-password"><button class="mud-btn" id="bw-eye" type="button">显示</button></div>
    </div>
    <label class="bw-toggle"><input type="checkbox" id="bw-hidden"> 隐藏网络名称（不广播 SSID）</label>
-   <div class="bw-field"><label for="bw-idle">无客户端自动休眠</label><select id="bw-idle"><option value="0">关闭（常开不休眠）</option><option value="5">5 分钟无客户端后休眠</option><option value="10">10 分钟无客户端后休眠</option><option value="15">15 分钟无客户端后休眠</option><option value="30">30 分钟无客户端后休眠</option><option value="60">60 分钟无客户端后休眠</option></select><div class="bw-muted">仅在未接外接电源且热点运行满 5 分钟后生效；修改立即保存。</div></div>
   </div>
   <div>
    <div class="bw-field"><label for="bw-band">频段</label><select id="bw-band"><option value="bg">2.4 GHz（穿墙兼容）</option><option value="a">5 GHz（高速稳定）</option><option value="6ghz">6 GHz（Wi-Fi 6E/7 · 需 WPA3）</option></select></div>
-   <div class="bw-field"><label for="bw-std">Wi-Fi 代际标准</label><select id="bw-std"><option value="5">Wi-Fi 5 (802.11ac)</option><option value="6">Wi-Fi 6 (802.11ax)</option><option value="7">Wi-Fi 7 (802.11be)</option></select></div>
    <div class="bw-field"><label for="bw-sec">加密方式</label><select id="bw-sec"><option value="wpa2">WPA2-PSK</option><option value="wpa2-wpa3">WPA2 / WPA3 混合</option><option value="wpa3">WPA3-SAE（Wi-Fi 7 推荐）</option><option value="open">开放网络（无密码）</option></select></div>
    <div class="bw-field"><label for="bw-country">国家 / 地区码</label><select id="bw-country"><option value="">保持当前 / 驱动默认</option><option value="CN">CN（中国）</option><option value="JP">JP（日本）</option><option value="US">US（美国）</option><option value="HK">HK（中国香港）</option><option value="TW">TW（中国台湾）</option><option value="SG">SG（新加坡）</option><option value="GB">GB（英国）</option><option value="DE">DE（德国）</option><option value="KR">KR（韩国）</option><option value="AU">AU（澳大利亚）</option></select></div>
-   <div class="bw-field"><label for="bw-txpower">发射功率预设</label><select id="bw-txpower"><option value="auto">自动（驱动自适应）</option><option value="10">低（10 dBm · 省电小范围）</option><option value="17">中（17 dBm · 均衡）</option><option value="23">高（23 dBm · 穿墙覆盖）</option></select></div>
+   <div class="bw-field"><label for="bw-idle">无客户端自动休眠</label><select id="bw-idle"><option value="0">关闭（常开不休眠）</option><option value="5">5 分钟无客户端后自动关闭</option><option value="10">10 分钟无客户端后自动关闭</option><option value="15">15 分钟无客户端后自动关闭</option><option value="30">30 分钟无客户端后自动关闭</option><option value="60">60 分钟无客户端后自动关闭</option></select><div class="bw-muted">由宿主机守护进程持续监测，连续无设备连接达到设定时长后自动关闭热点省电；修改立即保存。</div></div>
   </div>
  </div>
+ <div class="bw-muted" style="margin-top:4px">注：Wi-Fi 代际（802.11ax/be）与发射功率由 Android 驱动及当前地区监管域自动协商，已实时显示在上方状态卡。</div>
  <div class="bw-actions"><button class="mud-btn primary" id="bw-apply" type="button">保存并应用</button><span class="bw-muted">保存后热点会短暂重启；若你正连着热点，请重连后刷新。</span></div>
 </section>
 
 <section class="mud-card" style="margin-top:16px">
  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-  <div><h3 style="margin:0">已连设备管理</h3><div class="bw-muted" style="margin-top:4px">↑ 客户端上传 · ↓ 客户端下载（每 5 秒自动刷新）</div></div>
+  <div><h3 style="margin:0">已连设备管理</h3><div class="bw-muted" style="margin-top:4px">↑ 客户端上传 · ↓ 客户端下载（每 5 秒自动刷新，自动反查 iPhone 等 mDNS 设备名）</div></div>
   <button class="mud-btn" id="bw-clients-refresh" type="button">立即刷新设备</button>
  </div>
  <div class="bw-table-wrap">
@@ -151,8 +157,9 @@ return view.extend({
  </div>
 </div>`;
 
+		M.localize(root);
 		var q = function(id) { return root.querySelector('#bw-' + id); };
-		var busy = false, clientsBusy = false, lastTxPreset = 'auto';
+		var busy = false, clientsBusy = false, hasSavedPass = false, lastCfg = initialCfg || {};
 		var bandNames = { bg: '2.4 GHz', a: '5 GHz', '6ghz': '6 GHz' };
 		var secNames = { wpa2: 'WPA2-PSK', 'wpa2-wpa3': 'WPA2/WPA3 混合', wpa3: 'WPA3-SAE', open: '开放网络' };
 
@@ -160,8 +167,10 @@ return view.extend({
 
 		function paintStatus(c) {
 			c = c || {};
+			lastCfg = c;
+			hasSavedPass = !!c.has_password;
 			var badge = q('state-badge');
-			badge.textContent = c.active ? '运行中' : '已关闭';
+			badge.textContent = M.translate(c.active ? '运行中' : '已关闭');
 			badge.className = 'bw-badge ' + (c.active ? 'on' : 'off');
 			setText('s-ssid', c.ssid || '--');
 			var bLabel = bandNames[c.band] || c.band || '--';
@@ -170,7 +179,7 @@ return view.extend({
 			setText('s-txpower', (txVal == null || txVal === '' || txVal === 'auto') ? '自动' : (isFinite(Number(txVal)) ? (txVal + ' dBm') : String(txVal)));
 			setText('s-clients', c.clients_count != null ? (c.clients_count + ' 台') : '--');
 			setText('s-freq', (c.freq ? (c.freq + ' MHz') : '--') + ' · ' + (c.country || '默认地区'));
-			setText('s-proto', ('Wi-Fi ' + (c.standard || '?')) + ' · ' + (secNames[c.security] || c.security || '--') + (c.hidden ? ' · 隐藏 SSID' : ''));
+			setText('s-proto', (c.standard ? ('Wi-Fi ' + c.standard) : '自动协商') + ' · ' + (secNames[c.security] || c.security || '--') + (c.hidden ? ' · 隐藏 SSID' : ''));
 		}
 
 		function ensureOption(sel, value, label) {
@@ -187,36 +196,20 @@ return view.extend({
 			q('enabled').checked = !!c.active;
 			if (c.ssid) q('ssid').value = c.ssid;
 			q('band').value = (c.band === 'bg' || c.band === '6ghz') ? c.band : 'a';
-			q('std').value = (c.standard === '5' || c.standard === '6') ? c.standard : '7';
 			q('sec').value = (c.security === 'wpa3' || c.security === 'wpa2-wpa3' || c.security === 'open') ? c.security : 'wpa2';
 			q('hidden').checked = !!c.hidden;
 			ensureOption(q('country'), c.country || '', (c.country || '') + '（当前）');
 			q('country').value = c.country || '';
-			var tx = c.txpower;
-			if (tx == null || tx === '' || tx === 'auto') {
-				q('txpower').value = 'auto';
-			} else if (Number(tx) === 10 || Number(tx) === 17 || Number(tx) === 23) {
-				q('txpower').value = String(Number(tx));
-			} else {
-				ensureOption(q('txpower'), String(tx), '当前值（' + tx + ' dBm）');
-				q('txpower').value = String(tx);
-			}
-			lastTxPreset = q('txpower').value;
 			q('pass').value = '';
 			q('pass').placeholder = c.has_password ? '留空保持当前密码' : '请输入 8-63 位密码';
 			syncBandRules();
 		}
 
 		function syncBandRules() {
-			var b = q('band').value, secSel = q('sec'), stdSel = q('std');
+			var b = q('band').value, secSel = q('sec');
 			var openOpt = secSel && secSel.querySelector('option[value="open"]');
-			var std5Opt = stdSel && stdSel.querySelector('option[value="5"]');
 			if (openOpt) openOpt.disabled = (b === '6ghz');
-			if (std5Opt) std5Opt.disabled = (b === '6ghz');
-			if (b === '6ghz') {
-				secSel.value = 'wpa3';
-				if (stdSel.value === '5') stdSel.value = '6';
-			}
+			if (b === '6ghz' && secSel.value !== 'wpa3') secSel.value = 'wpa3';
 		}
 
 		function cellText(text, cls) {
@@ -247,8 +240,7 @@ return view.extend({
 			}
 			list.forEach(function(st) {
 				var tr = document.createElement('tr');
-				var name = st.hostname || '未知设备';
-				var nameTd = cellText(name);
+				var nameTd = cellText(st.hostname || '未命名设备');
 				var macTd = cellText(st.mac || '--', 'bw-mono');
 				var sigNum = (st.signal === null || st.signal === undefined || st.signal === '') ? NaN : Number(st.signal);
 				var hasSig = isFinite(sigNum) && sigNum >= -120 && sigNum < 0;
@@ -256,9 +248,7 @@ return view.extend({
 				var ackNum = (st.ack_signal === null || st.ack_signal === undefined || st.ack_signal === '') ? NaN : Number(st.ack_signal);
 				if (isFinite(ackNum) && ackNum >= -120 && ackNum < 0) macTd.title = 'ACK 信号: ' + ackNum + ' dBm';
 				var sigTd = cellText(sigText);
-				if (hasSig) {
-					sigTd.style.color = sigNum >= -70 ? '#37c978' : (sigNum >= -80 ? '#e2b93b' : '#ef6461');
-				}
+				if (hasSig) sigTd.style.color = sigNum >= -70 ? '#37c978' : (sigNum >= -80 ? '#e2b93b' : '#ef6461');
 				var rateTd = twoLine('↑ ' + fmtRate(st.uplink_mbps != null ? st.uplink_mbps : st.rx_rate), '↓ ' + fmtRate(st.downlink_mbps != null ? st.downlink_mbps : st.tx_rate));
 				var durTd = cellText(fmtDuration(st.connected_time != null ? st.connected_time : st.uptime));
 				var flowTd = twoLine('↑ ' + fmtBytes(st.uplink_bytes), '↓ ' + fmtBytes(st.downlink_bytes));
@@ -266,39 +256,43 @@ return view.extend({
 				var btn = document.createElement('button');
 				btn.type = 'button'; btn.className = 'mud-btn'; btn.textContent = '断开连接';
 				btn.onclick = function() {
-					if (clientsBusy) return;
-					if (typeof confirm === 'function' && !confirm('确定断开客户端 ' + (st.hostname || st.ip || st.mac) + ' (' + st.mac + ') 吗？')) return;
-					clientsBusy = true; btn.disabled = true; btn.textContent = '断开中…';
-					callKick(st.mac).then(function(r) {
-						if (r && r.ok) {
-							M.toast('已断开客户端 ' + st.mac, { type: 'success' });
-							q('msg').textContent = '已踢出 ' + st.mac + '，客户端列表稍后自动更新。';
-							setTimeout(function() { clientsBusy = false; refreshClients(); }, 600);
-						} else {
-							M.toast((r && r.error) || '断开失败', { type: 'error' });
-							q('msg').textContent = '断开失败：' + ((r && r.error) || '未知错误');
-							clientsBusy = false; btn.disabled = false; btn.textContent = '断开连接';
-						}
-					}).catch(function(e) {
-						clientsBusy = false; btn.disabled = false; btn.textContent = '断开连接';
-						q('msg').textContent = '断开请求失败：' + e.message;
-					});
+					if (clientsBusy || self._disposed) return;
+					M.confirmBox('断开客户端？', '确定断开客户端 ' + (st.hostname || st.ip || st.mac) + ' (' + st.mac + ') 吗？', { danger: true, okText: '断开' })
+						.then(function(yes) {
+							if (!yes || self._disposed) return;
+							clientsBusy = true; btn.disabled = true; btn.textContent = '断开中…';
+							callKick(st.mac).then(function(r) {
+								if (self._disposed) return;
+								if (r && r.ok) {
+									M.toast('已断开客户端 ' + st.mac, { type: 'success' });
+									q('msg').textContent = '已踢出 ' + st.mac + '，客户端列表稍后自动更新。';
+									setTimeout(function() { clientsBusy = false; if (!self._disposed) refreshClients(); }, 600);
+								} else {
+									M.toast((r && r.error) || '断开失败', { type: 'error' });
+									q('msg').textContent = '断开失败：' + ((r && r.error) || '未知错误');
+									clientsBusy = false; btn.disabled = false; btn.textContent = '断开连接';
+								}
+							}).catch(function(e) {
+								clientsBusy = false; btn.disabled = false; btn.textContent = '断开连接';
+								if (!self._disposed) q('msg').textContent = '断开请求失败：' + e.message;
+							});
+						});
 				};
 				actTd.appendChild(btn);
-				if (!st.hostname) nameTd.textContent = '未命名设备';
 				tr.append(nameTd, cellText(st.ip || '--', 'bw-mono'), macTd, sigTd, rateTd, durTd, flowTd, actTd);
 				tbody.appendChild(tr);
 			});
 		}
 
 		function refreshClients(quiet) {
-			if (clientsBusy) return Promise.resolve();
+			if (clientsBusy || self._disposed) return Promise.resolve();
 			clientsBusy = true;
 			return callClients().then(function(r) {
+				if (self._disposed) return;
 				if (r && r.ok !== false) paintClients(r);
 				else if (!quiet) q('msg').textContent = '客户端列表读取失败：' + ((r && r.error) || '未知错误');
 			}).catch(function(e) {
-				if (!quiet) q('msg').textContent = '客户端列表读取失败：' + e.message;
+				if (!self._disposed && !quiet) q('msg').textContent = '客户端列表读取失败：' + e.message;
 			}).finally(function() { clientsBusy = false; });
 		}
 
@@ -312,10 +306,11 @@ return view.extend({
 			if (busy) return;
 			busy = true; q('msg').textContent = '正在读取热点状态与配置…';
 			Promise.all([callGet(), callClients()]).then(function(rs) {
+				if (self._disposed) return;
 				paintStatus(rs[0]); fillForm(rs[0]); paintClients(rs[1]);
 				q('msg').textContent = (rs[0] && rs[0].ok !== false) ? '已刷新。' : ('读取失败：' + ((rs[0] && rs[0].error) || '未知错误'));
 			}).catch(function(e) {
-				q('msg').textContent = '刷新失败：' + e.message;
+				if (!self._disposed) q('msg').textContent = '刷新失败：' + e.message;
 			}).finally(function() { busy = false; });
 		};
 		q('clients-refresh').onclick = function() { refreshClients(false); };
@@ -325,7 +320,7 @@ return view.extend({
 			if (!sel) return;
 			var raw = data && data.minutes != null && data.minutes !== '' ? Number(data.minutes) : 0;
 			var m = (isFinite(raw) && raw >= 0 && raw <= 120) ? Math.floor(raw) : 0;
-			ensureOption(sel, String(m), m === 0 ? '关闭（常开不休眠）' : (m + ' 分钟无客户端后休眠'));
+			ensureOption(sel, String(m), m === 0 ? '关闭（常开不休眠）' : (m + ' 分钟无客户端后自动关闭'));
 			sel.value = String(m);
 		}
 		paintIdle(initialIdle);
@@ -335,6 +330,7 @@ return view.extend({
 			var minutes = Number(idleSel.value);
 			idleSel.disabled = true;
 			callIdleSet(minutes).then(function(r) {
+				if (self._disposed) return;
 				if (r && r.ok) {
 					paintIdle(r);
 					M.toast(minutes ? ('无客户端自动休眠已设为 ' + minutes + ' 分钟') : '已关闭无客户端自动休眠', { type: 'success' });
@@ -343,7 +339,7 @@ return view.extend({
 					callIdleGet().then(paintIdle).catch(function() {});
 				}
 			}).catch(function(e) {
-				M.toast('自动休眠设置失败：' + e.message, { type: 'error' });
+				if (!self._disposed) M.toast('自动休眠设置失败：' + e.message, { type: 'error' });
 			}).finally(function() { idleSel.disabled = false; });
 		};
 
@@ -355,6 +351,7 @@ return view.extend({
 			bodyEl.textContent = '正在生成二维码…';
 			modal.hidden = false;
 			callQr().then(function(r) {
+				if (self._disposed) return;
 				bodyEl.textContent = '';
 				if (!r || !r.ok) {
 					bodyEl.textContent = '生成失败：' + ((r && r.error) || '请确认热点配置已保存');
@@ -367,15 +364,12 @@ return view.extend({
 					img.src = 'data:image/png;base64,' + r.png_base64;
 					bodyEl.appendChild(img);
 					var tip = document.createElement('div');
-					var tipText = document.createTextNode('使用手机相机或另一台设备扫码连接（二维码包含热点密码，请勿公开分享）。');
-					tip.appendChild(tipText);
+					tip.textContent = '使用手机相机或另一台设备扫码连接（二维码包含热点密码，请勿公开分享）。';
 					tip.className = 'bw-muted';
 					bodyEl.appendChild(tip);
-				} else {
-					var qrPayload = r.qr_text || r.payload || '';
-					var note = document.createElement('p');
-					note.className = 'bw-muted';
-					note.textContent = '标准 Wi-Fi 连接码（包含热点密码，请勿公开分享）：';
+				}
+				var qrPayload = r.qr_text || r.payload || '';
+				if (qrPayload) {
 					var pre = document.createElement('div');
 					pre.className = 'bw-qr-text';
 					pre.textContent = qrPayload;
@@ -388,48 +382,59 @@ return view.extend({
 						if (navigator.clipboard && navigator.clipboard.writeText) {
 							navigator.clipboard.writeText(qrPayload).then(function() {
 								M.toast('已复制 Wi-Fi 连接串', { type: 'success' });
-							}).catch(function() {
-								M.toast('请手动长按上方文本复制', { type: 'info' });
-							});
+							}).catch(function() { M.toast('请手动长按上方文本复制', { type: 'info' }); });
 						} else {
 							M.toast('请手动长按上方文本复制', { type: 'info' });
 						}
 					};
-					bodyEl.append(note, pre, copyBtn);
+					bodyEl.append(pre, copyBtn);
 				}
 			}).catch(function(e) {
-				bodyEl.textContent = '二维码请求失败：' + e.message;
+				if (!self._disposed) bodyEl.textContent = '二维码请求失败：' + e.message;
 			});
 		};
 
 		q('apply').onclick = function() {
 			if (busy) return;
 			var ssid = q('ssid').value.trim();
-			if (!ssid) { q('msg').textContent = '请填写热点名称 SSID。'; return; }
+			var pass = q('pass').value;
+			var sec = q('sec').value;
+			if (!ssid) { M.toast('请填写热点名称 SSID', { type: 'error' }); return; }
+			if (utf8ByteLength(ssid) > 32) { M.toast('热点名称 (SSID) UTF-8 长度不能超过 32 字节', { type: 'error' }); return; }
+			if (sec !== 'open') {
+				if (pass !== '' && (pass.length < 8 || pass.length > 63)) {
+					M.toast('WPA/WPA2/WPA3 热点密码须为 8–63 位字符', { type: 'error' }); return;
+				}
+				if (pass === '' && !hasSavedPass) {
+					M.toast('当前加密方式需要设置 8–63 位热点密码', { type: 'error' }); return;
+				}
+			}
 			busy = true; q('apply').disabled = true; q('msg').textContent = '正在应用配置，热点将短暂重启…';
 			callSet(
 				q('enabled').checked ? '1' : '0',
 				ssid,
-				q('pass').value,
+				pass,
 				q('band').value,
-				q('std').value,
-				q('sec').value,
+				lastCfg.standard || '',
+				sec,
 				q('hidden').checked ? '1' : '0',
 				q('country').value,
-				q('txpower').value
+				''
 			).then(function(r) {
+				if (self._disposed) return;
 				if (r && r.ok) {
 					paintStatus(r.config || {}); fillForm(r.config || {});
-					q('msg').textContent = '已应用并生效！';
-					M.toast('Wi-Fi 热点配置已生效', { type: 'success' });
-					setTimeout(function() { refreshClients(true); }, 1200);
+					var noteTxt = r.note ? ('（' + r.note + '）') : '';
+					q('msg').textContent = '已应用并生效！' + noteTxt;
+					M.toast('Wi-Fi 热点配置已生效' + noteTxt, { type: 'success' });
+					setTimeout(function() { if (!self._disposed) refreshClients(true); }, 1200);
 				} else {
 					var err = (r && r.error) || '应用失败';
 					q('msg').textContent = '失败：' + err;
 					M.toast(err, { type: 'error' });
 				}
 			}).catch(function(e) {
-				q('msg').textContent = '请求超时或连接中断（若你正连着热点，请重新连回后刷新）：' + e.message;
+				if (!self._disposed) q('msg').textContent = '请求超时或连接中断（若你正连着热点，请重新连回后刷新）：' + e.message;
 			}).finally(function() { busy = false; q('apply').disabled = false; });
 		};
 
@@ -437,11 +442,15 @@ return view.extend({
 		fillForm(initialCfg);
 		paintClients(initialClients || { clients: [], clients_count: initialCfg.clients_count });
 		q('msg').textContent = initialCfg.ok === false ? ('读取失败：' + (initialCfg.error || '未知错误')) : '与手机系统「设置 → 热点」共用底层驱动；修改配置会短暂断开热点重连。';
-		var timer = setInterval(function() {
-			if (!root.isConnected) { clearInterval(timer); return; }
+		this._timer = setInterval(function() {
+			if (self._disposed || !root.isConnected) { clearInterval(self._timer); self._timer = null; return; }
 			if (!busy && !clientsBusy && (typeof document.hidden === 'undefined' || !document.hidden)) refreshClients(true);
 		}, 5000);
 		return root;
+	},
+	unload: function() {
+		this._disposed = true;
+		if (this._timer) { clearInterval(this._timer); this._timer = null; }
 	},
 	handleSaveApply: null, handleSave: null, handleReset: null
 });

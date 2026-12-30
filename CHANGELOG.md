@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.0.0-r9
+- **彻底修复真机实测四大故障（制式误判 / 网速恒 0 / 短信串卡 / 热点主机名）**：
+  - **严格 3GPP 制式铁律**：彻底修复纯 4G LTE B3 驻网时因基带 `0x00AC` 残留缓存或孤立 RSRP 被误判为 5G/5G-A 的问题；明确区分 `5G-A`（仅纯 SA 多载波 NR-CA 或 SA `NR_ADVANCED`）、`5G SA`、`5G NSA`（LTE 锚点 + 实激活 NR SCG）、`4G+`、`4G`，彻底消除不合 3GPP 标准的「5G-A NSA」文案，同时严格保留真 NSA 检测绝不一刀切；补全 `n41`/`n28` 重叠 ARFCN 频段优先匹配与全量 LTE 频段表。
+  - **彻底修复实时上下行速率恒为 0**：修复 OpenWrt ucode `rates.uc` / `dash.uc` / `traffic-policy` / `traffic-alert.uc` 中 `int("0x1003") === 0` 导致所有 UP 网卡被跳过的问题；修正 `parseConnectivityRoutesFull` 将无 `NOT_VPN` 标记的物理口误杀及 `NOT_SUSPENDED` 解析错误，并新增测速网卡名徽标与离线清空波形。
+  - **彻底修复双卡短信隔离与真删**：修复 Android 17 真机 `dumpsys isub` 输出中 `iccId=******[****]` 内嵌方括号截断正则导致无法识别双卡 `subId`、进而回退 `1=1` 混显两卡短信的问题；短信页新增显式卡槽标题、翻页加载更多、`unload()` 清理轮询与传 `'1'` 真正同步删系统短信；修复 `bixi-sms` 空白 `next_id` `NaN` 与 UTF-8 截断乱码；修复 QMI WMS `encodeGsm7Bit` 7-septet CR 填充。
+  - **热点客户端 iPhone 主机名反查与真二维码**：通过 `dumpsys tethering` / `dumpsys network_stack` 及本地 UDP 5353 单播 mDNS PTR 反查自动解析 iPhone / macOS 设备名；新增纯 Go 零依赖 ISO/IEC 18004 QR PNG 生成器直接渲染扫码连 Wi-Fi 二维码；修正首页客户端 `↓下行 ↑上行` 方向及加密中文名；移除 Android SoftAP 不可生效的假发射功率/代际编辑框改状态卡只读展示。
+- **全仓逐按钮逐字重审与系统级加固（rpcd / ucode / Go / C / LuCI / WebUI）**：
+  - **消除容器 `/dev/stdin` 与 rpcd schema 陷阱**：修复 `bixi-wifi`、`unisoc-network-performance`、`euicc` 中 `"Boolean"`/`"Number"`/`"Array"` 非法 rpcd schema；覆写 `mu300dash`、`forward-*.uc`、`apn`、`sim-pin`、`bixi-bridge-call`、`traffic-policy` 全面清除 ucode `/dev/stdin` 读取并改为标准 `fs.stdin.read` 与安全 Unix Socket / stdin 管道传参（保护激活码、PIN、APN 密码零命令行泄露）。
+  - **eSIM (eUICC) 深度加固**：C 驱动 `bixi-lpac-qmi-qrtr.c` 补 `EAGAIN` 处理并扩展 ISO/IEC 7816-4 逻辑通道至 `1..19`；移出误放 ISD-R 的 `euiccESTK`、补 `Xesim` AID；放行代理 Fake-IP (`198.18.0.0/15`, `fc00::/18`) 与 NAT64 (`64:ff9b::/96`)；用户拒绝安装预览预留 5 秒下发 `ES9+.CancelSession` 防锁死一次性激活码；前端移除假 `AT+CSIM` 下拉、修复 `fail()` 业务错误死锁与粘性 `euDisabled`、支持失败通知明细展示与 `current` 任务续接。
+  - **网络锁定 / 流量 / SIM / APN / CPU / TTL / 电池全修**：网络锁定补入「仅 5G SA (`nr_only`)」与 NR 手动锁小区频段下拉、消除空白确认弹窗并加防重入锁；流量页在 Android 永远初始化双卡账本并在失活重激活时重置基线防共享网卡重复计费；APN 页支持双卡切换、APN 必填校验与系统预置保护；CPU 温区按 `z.id` 唯一匹配解决同名传感器串写，核心开关补确认框，电池页移除展锐失效充电卡片并实现静默轮询；TTL 联动 `tether_offload_disabled` 防硬件卸载绕过；`device-usb` 对齐 Go 路径并自动清理未插线超时 `pending`。
+  - **待机超低功耗优化与 KSU WebUI 加固**：后台未启用短信转发时停跑定期 `bixi-sms sync` 并将容器巡检拉长至 30s；宿主机 `bixi-owrtd` 待机降频至 30s 自适应巡检；KSU WebUI 拆出独立服务日志框、采用 `bootstrap --bg` 脱离 App cgroup 防 HyperOS 切后台冻结、改用自绘确认弹窗与 `am start --user 0` + 一键复制地址；新增 `state/overlay.manifest` 升级自动清理废弃文件，打包脚本 `build_module.sh` 内置全量 `go test -race` / `sh -n` / `node --check` / rpcd & `/dev/stdin` 静态门禁。
+
 ## v1.0.0-r8
 - **Android 原生 eSIM (eUICC) 全功能真实现（读卡 / 切卡 / 启停 / 重命名 / 删除 / 激活码下载 / 通知处理）**：
   - 基于上游 `estkme-group/lpac v2.3.0` 静态交叉编译零外部动态库依赖的 ARM64 `bixi-lpac`（内置零依赖 `AF_QIPCRTR` QMI UIM `qmi_qrtr` APDU 驱动与 `http/stdio` 驱动，新增可复现构建脚本 `scripts/build_bixi_lpac.sh`）。

@@ -36,7 +36,7 @@ function preset(name) {
 	var title = M.translate('短信') + ' {from}', content = '{text}\n{time} · {sim} · {device}';
 	var presets = {
 		json: ['https://example.com/sms', { from: '{from}', text: '{text}', time: '{time}', sim: '{sim}', device: '{device}' }],
-		bark: ['https://api.day.app/push', { device_key: 'YOUR_KEY', title: title, body: content, group: 'MU300' }],
+		bark: ['https://api.day.app/push', { device_key: 'YOUR_KEY', title: title, body: content, group: 'OpenWrt-KSU' }],
 		pushplus: ['https://www.pushplus.plus/send', { token: 'YOUR_TOKEN', title: title, content: content, template: 'txt' }],
 		serverchan: ['https://sctapi.ftqq.com/YOUR_SENDKEY.send', 'title={from}&desp={text}%0A{time}%20{sim}'],
 		telegram: ['https://api.telegram.org/botYOUR_TOKEN/sendMessage', { chat_id: 'YOUR_CHAT_ID', text: title + '\n' + content }],
@@ -140,7 +140,7 @@ return view.extend({
   <div class="mud-fwd-channel" data-method="sms">
    <div class="mud-fwd-field"><label for="mud-fwd-sms_to_phone">短信接收号码 · 每行一个，最多 3 个</label><textarea id="mud-fwd-sms_to_phone" placeholder="+8613800000000"></textarea></div>
    <label class="mud-fwd-toggle"><input id="mud-fwd-sms_forward_device_info" type="checkbox">附带设备信息</label>
-   <div class="mud-note">经本机 SIM 转发，可能产生短信费用；每条最多 70 个 UCS-2 单元，不限制每日转发条数。</div>
+   <div class="mud-note">经本机当前活跃 SIM 转发，可能产生短信费用；每条最长支持约 600 字（超长将按运营商规则分段发送）。</div>
   </div>
  </section>
  <section class="mud-card">
@@ -156,7 +156,7 @@ return view.extend({
   <h3 style="margin-top:18px">正则筛选（可选）</h3>
   <div id="mud-fwd-regex-details">
    <div class="mud-note" id="mud-fwd-legacy-filter-note" hidden>旧版号码与关键词黑名单已停用；如需继续拦截，请在下方正则筛选中设置。</div>
-   <div class="mud-note">号码和正文的筛选须同时通过。仅影响新收到的短信，不影响电源或来电通知。</div>
+   <div class="mud-note">号码和正文的筛选须同时通过。仅影响新收到的短信，不影响电源通知。</div>
    <div class="mud-fwd-field"><label for="mud-fwd-number_filter_mode">号码筛选</label><select id="mud-fwd-number_filter_mode"><option value="off">关闭筛选</option><option value="blacklist">黑名单：匹配则不转发</option><option value="whitelist">白名单：仅匹配才转发</option></select></div>
    <div class="mud-fwd-field"><label for="mud-fwd-number_filter_regex">号码正则 · 每行一条</label><textarea id="mud-fwd-number_filter_regex" spellcheck="false" placeholder="^106[0-9]+$"></textarea></div>
    <div class="mud-fwd-field"><label for="mud-fwd-text_filter_mode">正文筛选</label><select id="mud-fwd-text_filter_mode"><option value="off">关闭筛选</option><option value="blacklist">黑名单：匹配则不转发</option><option value="whitelist">白名单：仅匹配才转发</option></select></div>
@@ -266,10 +266,16 @@ return view.extend({
 		if (p.webhook_body && p.webhook_content_type === 'application/json') {
 			try { JSON.parse(p.webhook_body); } catch (e) { return '正文模板必须是有效 JSON'; }
 		}
-		if (p.enabled && ((p.method === 'webhook' && !p.webhook_url) ||
-			(p.method === 'dingtalk' && !p.dingtalk_webhook) ||
-			(p.method === 'sms' && !p.sms_to_phone) ||
-			(p.method === 'smtp' && !p.smtp_host))) return '请先配置当前转发渠道';
+		if (p.enabled) {
+			if (p.method === 'webhook' && !/^https:\/\//i.test(p.webhook_url)) return '请输入有效的 HTTPS Webhook 地址';
+			if (p.method === 'dingtalk' && !/^https:\/\//i.test(p.dingtalk_webhook)) return '请输入有效的钉钉机器人 HTTPS 地址';
+			if (p.method === 'sms' && !p.sms_to_phone) return '请先填写短信接收号码';
+			if (p.method === 'smtp') {
+				if (!p.smtp_host || !p.smtp_username || !p.smtp_to) return '请完整填写 SMTP 服务器、发件邮箱与收件邮箱';
+				var hasSavedPass = !!(this.saved && this.saved.smtp && this.saved.smtp.password_configured) && !p.clear_smtp_password;
+				if (!p.smtp_password && !hasSavedPass) return '请填写邮箱 SMTP 授权码 / 密码';
+			}
+		}
 		return '';
 	},
 	paintMethod: function() {
@@ -289,7 +295,7 @@ return view.extend({
 		history.replaceChildren();
 		(s.history || []).slice(0, 30).forEach(function(item) {
 			var row = document.createElement('div'); row.className = 'mud-fwd-event';
-			var kind = { sms: '短信', call: '来电提醒', power: '电源通知', test: '测试消息' }[item.kind] || '短信';
+			var kind = { sms: '短信', power: '电源通知', test: '测试消息' }[item.kind] || '短信';
 			[new Date(Number(item.time) * 1000).toLocaleString(), M.translate(kind) + (item.slot == null ? '' : ' · SIM ' + (Number(item.slot) + 1)) + ' · ' + M.translate(METHODS[item.method] || '未知'), result(item.result) + (item.http_code ? ' · HTTP ' + item.http_code : '')].forEach(function(value) {
 				var el = document.createElement('span'); el.textContent = value; row.appendChild(el);
 			});
@@ -325,9 +331,9 @@ return view.extend({
 		this.q('mode').onchange = function() { self.paintMethod(); };
 		this.q('webhook_method').onchange = function() { self.paintMethod(); };
 		this.q('preset').onchange = function() {
-			var name = this.value, p = preset(name); if (!p) return;
+			var sel = this, name = sel.value, p = preset(name); if (!p) return;
 			M.confirmBox('填入推送预设？', '将替换当前 Webhook 地址、正文及请求头，保存后才会生效。', { okText: '确定' }).then(function(yes) {
-				if (!yes) return;
+				if (!yes) { sel.value = ''; return; }
 				self.q('webhook_url').value = p[0];
 				self.q('webhook_method').value = 'POST';
 				self.q('webhook_content_type').value = typeof p[1] === 'string' ? 'application/x-www-form-urlencoded' : 'application/json';

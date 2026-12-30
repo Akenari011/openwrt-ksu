@@ -38,10 +38,25 @@ function write_atomic(path, content) {
     return false;
 }
 
+function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : null; }
+
+function read_next_id(path) {
+    let raw = trim(fs.readfile(path) || '');
+    if (!whole(raw, /^[0-9]+$/)) return 0;
+    return int(raw);
+}
+
+function utf8_truncate(str, max_bytes) {
+    if (length(str) <= max_bytes) return str;
+    let cut = max_bytes;
+    while (cut > 0 && (ord(str, cut) & 0xc0) == 0x80) cut--;
+    return substr(str, 0, cut);
+}
+
 function pad_right(s, width) {
     let str = '' + (s == null ? '' : s);
     str = replace(str, /[\r\n\t]+/g, ' ');
-    if (length(str) > width) return substr(str, 0, width);
+    if (length(str) > width) return utf8_truncate(str, width);
     while (length(str) < width) str += ' ';
     return str;
 }
@@ -95,7 +110,7 @@ function mirror_to_pool(messages, max_id) {
     let msg_dir = POOL_DIR + '/msg';
     mkdir_p(msg_dir);
     let next_file = POOL_DIR + '/next_id';
-    let cur_next = int(trim(fs.readfile(next_file) || '0'));
+    let cur_next = read_next_id(next_file);
     let new_next = cur_next;
     let written = 0;
     for (let m in messages || []) {
@@ -120,7 +135,8 @@ function mirror_to_pool(messages, max_id) {
         }
         if (id > new_next) new_next = id;
     }
-    if (int(max_id || 0) > new_next) new_next = int(max_id);
+    let m_max = int(max_id || 0);
+    if (m_max > new_next) new_next = m_max;
     if (new_next > cur_next || !fs.stat(next_file)) {
         write_atomic(next_file, sprintf('%d\n', new_next));
     }
@@ -128,7 +144,7 @@ function mirror_to_pool(messages, max_id) {
 }
 
 function cmd_list(raw_page) {
-    let page = raw_page ? int(raw_page) : 1;
+    let page = (raw_page && whole('' + raw_page, /^[0-9]+$/)) ? int(raw_page) : 1;
     if (!page || page < 1) page = 1;
     let resp = bridge_call({ action: 'sms_list', slot: SIM_SLOT, page: page }, 12000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_list failed');
@@ -148,7 +164,7 @@ function cmd_list(raw_page) {
 }
 
 function cmd_show(raw_id) {
-    if (!raw_id || !match('' + raw_id, /^[0-9]+$/)) die('bad id');
+    if (!raw_id || !whole('' + raw_id, /^[0-9]+$/)) die('bad id');
     let resp = bridge_call({ action: 'sms_show', slot: SIM_SLOT, id: int(raw_id) }, 12000);
     if (!resp || !resp.ok || !resp.msg) die(resp?.error || 'sms_show failed');
     let m = resp.msg;
@@ -168,14 +184,15 @@ function cmd_send(num, text) {
     printf('%s\n', resp.reply || 'sent');
 }
 
-function cmd_delete(raw_id) {
+function cmd_delete(raw_id, flag) {
     if (!raw_id) die('bad id');
+    let with_sim = (flag == '--sim');
     if (raw_id == 'all') {
         // Protect system SMS DB from accidental mass wipe; only purge local forward pool
         let msg_dir = POOL_DIR + '/msg';
         let cnt = 0;
         for (let name in fs.lsdir(msg_dir) || []) {
-            if (match(name, /^[0-9]+$/)) {
+            if (whole(name, /^[0-9]+$/)) {
                 fs.unlink(msg_dir + '/' + name);
                 cnt++;
             }
@@ -183,9 +200,11 @@ function cmd_delete(raw_id) {
         printf('deleted %d\n', cnt);
         return;
     }
-    if (!match('' + raw_id, /^[0-9]+$/)) die('bad id');
+    if (!whole('' + raw_id, /^[0-9]+$/)) die('bad id');
     let id_val = int(raw_id);
-    let resp = bridge_call({ action: 'sms_delete', slot: SIM_SLOT, id: id_val }, 20000);
+    // Android SMS list reads directly from system mmssms.db, so deleting a specific ID removes it from Android DB
+    // (scoped strictly to SIM_SLOT) and cleans any local forward pool mirror.
+    let resp = bridge_call({ action: 'sms_delete', slot: SIM_SLOT, id: id_val, sim: with_sim }, 20000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_delete failed');
     let p = POOL_DIR + '/msg/' + sprintf('%06d', id_val);
     if (fs.stat(p)) fs.unlink(p);
@@ -193,7 +212,7 @@ function cmd_delete(raw_id) {
 }
 
 function cmd_sync() {
-    let cur_next = int(trim(fs.readfile(POOL_DIR + '/next_id') || '0'));
+    let cur_next = read_next_id(POOL_DIR + '/next_id');
     let resp = bridge_call({ action: 'sms_sync', slot: SIM_SLOT, after_id: cur_next }, 15000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_sync failed');
     let written = mirror_to_pool(resp.messages || [], resp.max_id || 0);
@@ -204,6 +223,6 @@ let cmd = ARGV[0] || '';
 if (cmd == 'list') cmd_list(ARGV[1]);
 else if (cmd == 'show') cmd_show(ARGV[1]);
 else if (cmd == 'send') cmd_send(ARGV[1], ARGV[2]);
-else if (cmd == 'delete') cmd_delete(ARGV[1]);
+else if (cmd == 'delete') cmd_delete(ARGV[1], ARGV[2]);
 else if (cmd == 'sync') cmd_sync();
 else die('usage: bixi-sms {list [page]|show <id>|send <num> <text>|delete <id|all> [--sim]|sync}');

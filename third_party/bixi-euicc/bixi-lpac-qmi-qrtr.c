@@ -4,7 +4,7 @@
  *
  * Adapted for Xiaomi bixi (SM8750): discovers UIM on the same QRTR node as the NAS
  * service (using dedicated short-lived lookup sockets and a clean QMI data socket;
- * never assumes a fixed modem node) and restricts ISO7816 channels to 1..3.
+ * never assumes a fixed modem node) and supports ISO7816 logical channels 1..19.
  * Speaks QMI_SERVICE_UIM (0x0B) directly without libqmi-glib / libqrtr-glib / glib2:
  *   - QMI_UIM_SEND_APDU            (0x003B)
  *   - QMI_UIM_LOGICAL_CHANNEL      (0x003F) [Close Logical Channel: TLV 0x01 Slot, TLV 0x11 Channel ID]
@@ -130,7 +130,7 @@ static ssize_t qrtr_recv_until(int fd, uint8_t *buf, size_t cap, struct sockaddr
         socklen_t flen = sizeof(*from);
         ssize_t n = recvfrom(fd, buf, cap, 0, (struct sockaddr *)from, &flen);
         if (n < 0) {
-            if (errno == EINTR)
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
             return -1;
         }
@@ -401,7 +401,7 @@ static int apdu_interface_connect(struct euicc_ctx *ctx)
         }
     }
 
-    if (!found && nas_count == 0 && uim_count > 0) {
+    if (!found && uim_count > 0) {
         best_addr.sq_family = AF_QIPCRTR;
         best_addr.sq_node = uim_entries[0].node;
         best_addr.sq_port = uim_entries[0].port;
@@ -509,10 +509,10 @@ static int apdu_interface_logic_channel_open(struct euicc_ctx *ctx, const uint8_
         return -1;
     }
 
-    if (ch < 1 || ch > 3) {
+    if (ch < 1 || ch > 19) {
         if (ch != 0)
             raw_close_channel(q, ch);
-        fprintf(stderr, "qmi_qrtr: [ERR:CHANNEL_RANGE] logical channel %u outside allowed range 1..3\n", ch);
+        fprintf(stderr, "qmi_qrtr: [ERR:CHANNEL_RANGE] logical channel %u outside allowed range 1..19\n", ch);
         return -1;
     }
 
@@ -542,7 +542,7 @@ static int apdu_interface_transmit(struct euicc_ctx *ctx, uint8_t **rx_out, uint
     struct u60_qrtr_uim *q = ctx ? ctx->apdu.interface->userdata : NULL;
     *rx_out = NULL;
     *rx_len = 0;
-    if (!q || q->fd < 0 || q->last_channel < 1 || q->last_channel > 3 || !tx || tx_len == 0 || tx_len > 1500)
+    if (!q || q->fd < 0 || q->last_channel < 1 || q->last_channel > 19 || !tx || tx_len == 0 || tx_len > 1500)
         return -1;
 
     /* QMI_UIM_SEND_APDU (0x003B):
@@ -554,7 +554,15 @@ static int apdu_interface_transmit(struct euicc_ctx *ctx, uint8_t **rx_out, uint
     tlvs[o++] = 0x01; tlvs[o++] = 0x01; tlvs[o++] = 0x00; tlvs[o++] = q->slot;
     tlvs[o++] = 0x02; put_le16(tlvs + o, (uint16_t)(2u + tx_len)); o += 2;
     put_le16(tlvs + o, (uint16_t)tx_len); o += 2;
-    memcpy(tlvs + o, tx, tx_len); o += tx_len;
+    memcpy(tlvs + o, tx, tx_len);
+    /* libeuicc sets CLA = (cla & 0xF0) | (ch & 0x0F), which is only valid for ISO7816 basic
+     * channels 0..3. For extended logical channels 4..19, rewrite CLA per ISO/IEC 7816-4:
+     * bit 7 preserved (0x80 proprietary / 0x00 interindustry), bit 6 set (0x40), bits 0..3 = ch-4. */
+    if (q->last_channel >= 4 && q->last_channel <= 19) {
+        uint8_t orig_cla = tlvs[o];
+        tlvs[o] = (uint8_t)((orig_cla & 0x80u) | 0x40u | ((uint8_t)(q->last_channel - 4) & 0x0fu));
+    }
+    o += tx_len;
     tlvs[o++] = 0x10; tlvs[o++] = 0x01; tlvs[o++] = 0x00; tlvs[o++] = (uint8_t)q->last_channel;
 
     uint8_t rx[4096];
@@ -601,15 +609,17 @@ static int apdu_interface_transmit(struct euicc_ctx *ctx, uint8_t **rx_out, uint
 static int libapduinterface_init(struct euicc_apdu_interface *ifstruct)
 {
     set_deprecated_env_name(ENV_UIM_SLOT, "UIM_SLOT");
+    int slot = getenv_or_default(ENV_UIM_SLOT, 1);
+    if (slot < 1 || slot > 2) {
+        fprintf(stderr, "qmi_qrtr: [ERR:NO_SIM] invalid %s=%d (must be 1 or 2)\n", ENV_UIM_SLOT, slot);
+        return -1;
+    }
     struct u60_qrtr_uim *q = calloc(1, sizeof(*q));
     if (!q)
         return -1;
     q->fd = -1;
     q->txn = 1;
     q->last_channel = -1;
-    int slot = getenv_or_default(ENV_UIM_SLOT, 1);
-    if (slot < 1 || slot > 2)
-        slot = 1;
     q->slot = (uint8_t)slot;
 
     memset(ifstruct, 0, sizeof(*ifstruct));

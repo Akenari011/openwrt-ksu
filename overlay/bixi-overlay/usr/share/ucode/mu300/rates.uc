@@ -11,13 +11,19 @@ function valid_dev(name) {
 		readfile('/sys/class/net/' + name + '/statistics/rx_bytes') != null;
 }
 
+function parse_flags(fl) {
+	if (!fl) return null;
+	if (whole(fl, /^0[xX][0-9a-fA-F]+$/)) return int(fl, 16);
+	if (whole(fl, /^[0-9]+$/)) return int(fl, 10);
+	return null;
+}
+
 function iface_is_up(name) {
 	let fl = trim(readfile('/sys/class/net/' + name + '/flags') || '');
-	if (fl) {
-		let v = int(fl);
-		if (v != null) return (v & 1) != 0;
-	}
-	return trim(readfile('/sys/class/net/' + name + '/operstate') || '') == 'up';
+	let v = parse_flags(fl);
+	if (v != null) return (v & 1) != 0;
+	let op = trim(readfile('/sys/class/net/' + name + '/operstate') || '');
+	return op == 'up' || op == 'unknown';
 }
 
 function wan_json_dev() {

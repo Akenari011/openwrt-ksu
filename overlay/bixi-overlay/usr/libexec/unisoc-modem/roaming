@@ -34,7 +34,8 @@ if (type(input) != 'object' || (input.slot != '0' && input.slot != '1' && input.
 
 const slot = +input.slot;
 const cfg = uci.cursor(getenv('MU300_ROAMING_CONFIG'));
-if (slot == 1 && cfg.get('unisoc_modem', 'main', 'sim_slots') != '2')
+const is_android = getenv('BIXI_OWRT_ANDROID_HOST') == '1';
+if (slot == 1 && !is_android && cfg.get('unisoc_modem', 'main', 'sim_slots') != '2')
     fail('roaming_invalid');
 
 let bridge_res = null;
@@ -61,10 +62,16 @@ let reg_stat = sig?.reg?.stat;
 let reg5g_stat = sig?.reg5g?.stat;
 let known = (reg_stat != null || reg5g_stat != null);
 let is_roaming = (reg_stat == 5 || reg_stat == 10 || reg5g_stat == 5 || reg5g_stat == 10);
+if (bridge_res && bridge_res.ok && type(bridge_res.roaming) == 'bool') {
+    known = true;
+    is_roaming = bridge_res.roaming;
+}
 
 let enabled = false;
+let enabled_known = false;
 if (bridge_res && bridge_res.ok && type(bridge_res.enabled) == 'bool') {
     enabled = bridge_res.enabled;
+    enabled_known = (bridge_res.known !== false);
 } else {
     enabled = cfg.get('unisoc_modem', 'main', 'allow_roaming' + slot) == '1';
 }
@@ -77,6 +84,7 @@ print(sprintf('%J\n', {
     ok: 1,
     slot,
     enabled: +enabled,
+    known: enabled_known,
     roaming: known ? +is_roaming : null,
     blocked: +blocked
 }));

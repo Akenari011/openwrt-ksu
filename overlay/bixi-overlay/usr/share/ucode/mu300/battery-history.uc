@@ -64,8 +64,9 @@ function read_cells() {
         let uv = int_of(path + '/voltage_now'), ua = int_of(path + '/current_now'), t = int_of(path + '/temp');
         if (IS_ANDROID_HOST && ua != null) {
             let bst = text(path + '/status');
-            if (bst == 'Discharging' && ua > 0) ua = -ua;
+            if ((bst == 'Discharging' || bst == 'Not charging') && ua > 0) ua = -ua;
             else if (bst == 'Charging' && ua < 0) ua = -ua;
+            else if (bst == 'Full' && ua > -20000 && ua < 20000) ua = 0;
         }
         if (uv != null && uv > 0) { vsum += uv; vn++; }
         if (ua != null) { ua_sum += ua; has_ua = true; }
@@ -126,11 +127,15 @@ function add(t, pct, ma, mw, st) {
 
 function parse(data) {
 	for (let l in split(data ?? '', '\n')) {
-		let f = split(l, ',');
-		if (length(f) < 6 || !whole(f[0], /^[0-9]+$/)) continue;
+		let f = split(trim(l), ',');
+		if (length(f) < 6 || !whole(f[0], /^[0-9]+$/) || !whole(f[1], /^[0-9]+$/) || !whole(f[2], /^-?[0-9]+$/) || !whole(f[3], /^-?[0-9]+$/)) continue;
 		let t = int(f[0]);
+		let pct = int(f[1]);
+		if (pct < 0 || pct > 100) continue;
+		let st = substr(f[5], 0, 1);
+		if (!(st in ['C', 'F', 'P', 'D'])) continue;
 		if (length(T) && t <= T[-1]) continue;
-		add(t, int(f[1]), int(f[2]), int(f[3]), substr(f[5], 0, 1));
+		add(t, pct, int(f[2]), int(f[3]), st);
 	}
 }
 

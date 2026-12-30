@@ -3,9 +3,9 @@
 'require poll';
 'require mu300.common as M';
 
-/* 短信（bixi / 高通 QMI WMS & UIM 桥接版） */
+/* 短信（高通 QMI WMS & Android 系统短信数据库双卡隔离版） */
 
-var MAX_PAGES = 5;
+var DEFAULT_MAX_PAGES = 5;
 
 return view.extend({
 	load: function() { return Promise.resolve(); },
@@ -17,12 +17,13 @@ return view.extend({
 		root.className = 'mud mud-sms';
 		root.innerHTML = `
 <div class="mud-sec" style="margin-top:0">
-  <div class="mud-sms-heading"><h2>短信</h2><span id="mud-sms-stat"></span></div>
+  <div class="mud-sms-heading"><h2 id="mud-sms-title">短信</h2><span id="mud-sms-stat"></span></div>
   <div class="mud-note" id="mud-sms-capacity" style="display:none;margin-bottom:10px"></div>
   <div class="mud-sms-toolbar">
     <button class="mud-btn" id="mud-sms-refresh">刷新</button>
-    <button class="mud-btn" id="mud-sms-sync">从 SIM 同步</button>
-    <button class="mud-btn warn" id="mud-sms-clear">清空本地池</button>
+    <button class="mud-btn" id="mud-sms-sync">同步系统短信</button>
+    <button class="mud-btn" id="mud-sms-more" style="display:none">加载更多历史</button>
+    <button class="mud-btn warn" id="mud-sms-clear">清空本地缓存</button>
   </div>
   <div class="mud-chat">
     <div class="mud-sms-sidebar">
@@ -42,13 +43,17 @@ return view.extend({
       </div>
     </div>
   </div>
-  <div class="mud-note" id="mud-sms-note">发送与同步经宿主机 QMI WMS / Android 短信数据库（支持双卡按当前查看卡槽收发）；删除单条请点击气泡右上角图标。</div>
+  <div class="mud-note" id="mud-sms-note">按当前查看 SIM 卡槽严格隔离收发与显示（可在上方切换查看卡槽）；发送经高通 QMI WMS，同步读取 Android 宿主机短信库。删除单条请点击气泡右上角图标。</div>
 </div>`;
 		root.prepend(E('link', { rel: 'stylesheet', href: L.resource('view/mu300/sms.css') }));
 		M.localize(root);
+		this._root = root;
+		this._disposed = false;
 		this.Q = function(id) { return root.querySelector('#mud-' + id); };
 		this.sel = null;
 		this.convs = {};
+		this.cache = {};
+		this.maxPages = DEFAULT_MAX_PAGES;
 		this.wire(root);
 		this.reload();
 		M.simSelector(root);
@@ -56,31 +61,68 @@ return view.extend({
 		return root;
 	},
 
+	unload: function() {
+		this._disposed = true;
+		if (this._poll) poll.remove(this._poll);
+		if (this._syncTimer) { clearTimeout(this._syncTimer); this._syncTimer = null; }
+		if (this._sentTimer) { clearTimeout(this._sentTimer); this._sentTimer = null; }
+		if (this._jobTimer) { clearTimeout(this._jobTimer); this._jobTimer = null; }
+	},
+
 	wire: function(root) {
 		var self = this;
 
-		this.Q('sms-refresh').onclick = function() { self.reload(); };
-		poll.add(function() { return self.reload(); }, 5);
+		this.Q('sms-refresh').onclick = function() { self._sig = null; self.reload(); };
+		this._poll = function() {
+			if (self._disposed || document.hidden || !root.isConnected) return Promise.resolve();
+			return self.reload();
+		};
+		poll.add(this._poll, 5);
+		this.Q('sms-more').onclick = function() {
+			self.maxPages += 5;
+			self._sig = null;
+			self.reload();
+		};
 		this.Q('sms-sync').onclick = function() {
 			var btn = this;
 			M.busy(btn, true);
-			M.toast('正在后台从宿主机短信库同步短信…', { type: 'busy' });
+			M.toast('正在从宿主机系统短信库同步当前卡槽短信…', { type: 'busy' });
 			L.resolveDefault(M.callSmsSync()).then(function() {
 				M.busy(btn, false);
-				M.toast('短信同步已开始，几秒后自动刷新。', { type: 'success' });
-				setTimeout(function() { self.reload(); }, 5000);
+				if (self._disposed) return;
+				M.toast('短信同步已启动，稍后自动刷新。', { type: 'success' });
+				if (self._syncTimer) clearTimeout(self._syncTimer);
+				self._syncTimer = setTimeout(function() {
+					if (!self._disposed) { self._sig = null; self.reload(); }
+				}, 3500);
+			}, function() {
+				M.busy(btn, false);
+				if (!self._disposed) M.toast('触发同步失败', { type: 'error' });
 			});
 		};
 		this.Q('sms-clear').onclick = function() {
-			M.confirmBox('清空本地短信池', '只删容器本地缓存文件，宿主机与 SIM 上的短信不动。', { danger: true, okText: '清空' })
+			var slotLabel = M.slotName(M.selectedSlot());
+			M.confirmBox('清空本地短信缓存（' + slotLabel + '）', '仅清理当前卡槽在容器内的本地缓存，手机系统短信库不受影响；再次同步可恢复。', { danger: true, okText: '清空' })
 				.then(function(go) {
-					if (!go) return;
-					L.resolveDefault(M.callSmsDel('all')).then(function() { self.sel = null; self.reload(); });
+					if (!go || self._disposed) return;
+					L.resolveDefault(M.callSmsDel('all', '0')).then(function(r) {
+						if (self._disposed) return;
+						if (r && r.ok === 0) {
+							self.note(M.translate('清空失败：') + (r.error || '未知错误'), 'error');
+							return;
+						}
+						self.sel = null;
+						self.cache = {};
+						self._sig = null;
+						self.clearThread();
+						self.reload();
+					});
 				});
 		};
 		this.Q('sms-send').onclick = function() { self.send(); };
 		var txt = this.Q('sms-text');
 		txt.addEventListener('keydown', function(ev) {
+			if (ev.isComposing || ev.keyCode === 229) return;
 			if (ev.key == 'Enter' && !ev.shiftKey) { ev.preventDefault(); self.send(); }
 		});
 		txt.addEventListener('input', function() {
@@ -89,25 +131,34 @@ return view.extend({
 		});
 	},
 
-	delMsg: function(id) {
-			var self = this;
-			M.choiceBox('删除这条短信', '删除后不可恢复。',
-				[ { label: '取消', value: null },
-				  { label: '仅删本地', value: 'local' },
-				  { label: '本地 + 宿主机', value: 'sim', danger: true } ])
-				.then(function(choice) {
-					if (!choice) return;
-					L.resolveDefault(M.callSmsDel(id, choice === 'sim')).then(function(r) {
-						r = r || {};
-						if (!r.ok) { self.note(M.translate('删除失败') + (r.error ? ': ' + r.error : ''), 'error'); return; }
-						delete self.cache[id];
-						self.note(choice === 'sim' ? '已删除（本地 + 宿主机）' : '已删除（仅本地）', 'success');
-						self.reload();
-					});
-				});
-		},
+	clearThread: function() {
+		var msgsEl = this.Q('sms-msgs');
+		if (msgsEl) {
+			msgsEl.innerHTML = '<div class="mud-note" style="margin:8px 2px">' + M.esc(M.translate('选择左侧会话，或直接在下方输入号码发送。')) + '</div>';
+		}
+	},
 
-	note: function(t, type) { M.toast(t, { type: type || 'info' }); },
+	delMsg: function(id) {
+		var self = this;
+		M.choiceBox('删除这条短信', '「仅删本地缓存」仅从面板移除；「同步删系统短信」会同时从 Android 系统短信数据库中删除，不可恢复。',
+			[{ label: '取消', value: null },
+			 { label: '仅删本地缓存', value: 'local' },
+			 { label: '同步删系统短信', value: 'sim', danger: true }])
+			.then(function(choice) {
+				if (!choice || self._disposed) return;
+				L.resolveDefault(M.callSmsDel(String(id), choice === 'sim' ? '1' : '0')).then(function(r) {
+					if (self._disposed) return;
+					r = r || {};
+					if (!r.ok) { self.note(M.translate('删除失败') + (r.error ? ': ' + r.error : ''), 'error'); return; }
+					delete self.cache[id];
+					self._sig = null;
+					self.note(choice === 'sim' ? '已删除（本地 + 系统短信）' : '已删除（仅本地缓存）', 'success');
+					self.reload();
+				});
+			});
+	},
+
+	note: function(t, type) { if (!this._disposed) M.toast(t, { type: type || 'info' }); },
 
 	watchJob: function(quiet) {
 		if (this._jobWatch) return;
@@ -116,12 +167,13 @@ return view.extend({
 		var slot = M.selectedSlot(), started = Date.now();
 		var stop = function() { self._jobWatch = false; M.busy(btn, false); };
 		var tick = function() {
-			if (!btn.isConnected) { stop(); return; }
+			if (self._disposed || !btn || !btn.isConnected) { stop(); return; }
 			M.callSmsJob(slot).then(function(j) {
-				if (!btn.isConnected) { stop(); return; }
+				if (self._disposed || !btn.isConnected) { stop(); return; }
 				if (j && j.running && Date.now() - started < 120000) {
 					if (!announced) { M.busy(btn, true); self.note('发送中…', 'busy'); announced = true; }
-					setTimeout(tick, 1000); return;
+					self._jobTimer = setTimeout(tick, 1000);
+					return;
 				}
 				stop();
 				if (j && j.done && announced) self.sent(j);
@@ -132,10 +184,16 @@ return view.extend({
 	},
 
 	sent: function(r) {
+		if (this._disposed) return;
 		if (r.ok) {
 			this.note('已发送，稍后自动刷新。', 'success');
-			this.Q('sms-text').value = '';
-			setTimeout(L.bind(this.reload, this), 2500);
+			var txt = this.Q('sms-text');
+			if (txt) { txt.value = ''; txt.style.height = 'auto'; }
+			var self = this;
+			if (this._sentTimer) clearTimeout(this._sentTimer);
+			this._sentTimer = setTimeout(function() {
+				if (!self._disposed) { self._sig = null; self.reload(); }
+			}, 2500);
 		} else {
 			this.note(M.translate('发送失败：') + M.translate(r.error || '未知错误') +
 				(r.busy ? M.translate('（QMI 通道繁忙，稍后重试）') : ''), 'error');
@@ -154,6 +212,7 @@ return view.extend({
 		this.note('发送中…', 'busy');
 		L.resolveDefault(M.callSmsSend(num, text)).then(function(r) {
 			self._sending = false;
+			if (self._disposed) return;
 			r = r || {};
 			if (r.ok && r.job) { self.watchJob(false); return; }
 			M.busy(btn, false);
@@ -162,28 +221,35 @@ return view.extend({
 	},
 
 	reload: function() {
+		if (this._disposed) return Promise.resolve();
 		var self = this;
-		var all = [], page = 1;
+		var slot = String(M.selectedSlot());
+		var titleEl = this.Q('sms-title');
+		if (titleEl) titleEl.textContent = M.translate('短信') + ' · ' + M.slotName(slot);
+		var all = [], page = 1, totalPages = 1;
 		var step = function() {
-			return L.resolveDefault(M.callSmsList(page)).then(function(r) {
+			return L.resolveDefault(M.callSmsList(String(page))).then(function(r) {
+				if (self._disposed) return;
 				r = r || {};
 				if (r.error) {
 					self.Q('sms-convs').innerHTML = '<div class="mud-note">' + M.esc(r.error) + '</div>';
 					return;
 				}
 				all = all.concat(r.msgs || []);
-				var pages = r.pages || 1;
-				if (page < pages && page < MAX_PAGES) { page++; return step(); }
+				totalPages = Number(r.pages) || 1;
+				if (page < totalPages && page < self.maxPages) { page++; return step(); }
 				self.stat = r;
-				self.build(all);
+				var moreBtn = self.Q('sms-more');
+				if (moreBtn) moreBtn.style.display = (totalPages > self.maxPages) ? '' : 'none';
+				self.build(all, slot);
 			});
 		};
 		return step();
 	},
 
-	build: function(all) {
+	build: function(all, slot) {
 		var self = this;
-		var sig = (this.stat && this.stat.total) + '|' +
+		var sig = slot + '|' + (this.stat && this.stat.total) + '|' +
 			(this.stat && this.stat.sim_used) + '/' + (this.stat && this.stat.sim_total) + '|' + all.map(function(m) {
 			return m.id + ':' + m.status;
 		}).join(',');
@@ -208,12 +274,14 @@ return view.extend({
 		cap.style.display = fresh && st.sim_total > 0 ? '' : 'none';
 		if (fresh && st.sim_total > 0) {
 			cap.textContent = M.translate('SIM 存储') + ': ' + st.sim_used + '/' + st.sim_total +
-				(st.sim_used >= st.sim_total ? ' · ' + M.translate('SIM 存储已满；自动归档尚未释放空间，请检查短信服务。') : '');
+				(st.sim_used >= st.sim_total ? ' · ' + M.translate('SIM 存储已满；请检查短信服务。') : '');
 			cap.style.color = st.sim_used >= st.sim_total ? 'var(--error,#c93636)' : '';
 		}
 		var box = this.Q('sms-convs');
 		if (!peers.length) {
-			box.innerHTML = '<div class="mud-note" style="margin:6px">' + M.esc(M.translate('池子是空的：收到/发出的短信会出现在这里，或点「从 SIM 同步」。')) + '</div>';
+			this.sel = null;
+			this.clearThread();
+			box.innerHTML = '<div class="mud-note" style="margin:6px">' + M.esc(M.translate('当前卡槽暂无短信：收发短信后会显示在这里，也可点「同步系统短信」。')) + '</div>';
 			return;
 		}
 		box.innerHTML = peers.map(function(p) {
@@ -228,7 +296,12 @@ return view.extend({
 		box.querySelectorAll('.mud-conv').forEach(function(el) {
 			el.onclick = function() { self.open(el.getAttribute('data-peer')); };
 		});
-		if (this.sel && this.convs[this.sel]) this.open(this.sel);
+		if (this.sel && this.convs[this.sel]) {
+			this.open(this.sel);
+		} else if (this.sel && !this.convs[this.sel]) {
+			this.sel = null;
+			this.clearThread();
+		}
 	},
 
 	open: function(peer) {
@@ -255,7 +328,8 @@ return view.extend({
 			if (!full && m.status === 'unread') div.querySelector('.bd').style.fontWeight = '600';
 			msgsEl.scrollTop = keepScroll;
 			if (!full) {
-				L.resolveDefault(M.callSmsShow(m.id)).then(function(r) {
+				L.resolveDefault(M.callSmsShow(String(m.id))).then(function(r) {
+					if (self._disposed) return;
 					r = r || {};
 					if (!r.ok) return;
 					var body = (r.text || '').split('\n---\n').slice(1).join('\n---\n').trim();

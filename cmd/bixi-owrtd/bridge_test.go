@@ -467,10 +467,11 @@ func TestParseQmiUimCardStatus(t *testing.T) {
 	// Build synthetic TLV 0x10 with 2 cards:
 	// Card 0: Present, READY (appState=7), PIN1 disabled (pin1State=3, pin=3, puk=10)
 	// Card 1: Present, SIM PIN (appState=2), PIN1 enabled-not-verified (pin1State=1, pin=2, puk=10)
+	// Note QMI UIM wire format: uint16 LE where low byte = card/slot index, high byte = app index.
 	var b []byte
 	b = append(b, 0x00, 0x00) // gwPri: card 0, app 0
 	b = append(b, 0xff, 0xff) // 1xPri
-	b = append(b, 0x00, 0x01) // gwSec: card 1, app 0 (little-endian uint16 0x0100)
+	b = append(b, 0x01, 0x00) // gwSec: card 1, app 0 (low byte=card 1, high byte=app 0)
 	b = append(b, 0xff, 0xff) // 1xSec
 	b = append(b, 2)          // 2 cards
 
@@ -489,10 +490,10 @@ func TestParseQmiUimCardStatus(t *testing.T) {
 	b = append(b, 0, 1, 2, 10, 0, 3, 10)
 
 	st := parseQmiUimCardStatus((&qmiMessage{ID: uimMsgGetCardStatus}).with(0x10, b))
-	if !st[0].Present || !st[0].Powered || st[0].State != "READY" || st[0].PinEnabled == nil || *st[0].PinEnabled {
+	if !st[0].Present || !st[0].Powered || st[0].State != "READY" || st[0].PinEnabled == nil || *st[0].PinEnabled || !st[0].HasSession || st[0].SessionType != 0 {
 		t.Fatalf("unexpected card 0 status: %+v", st[0])
 	}
-	if !st[1].Present || st[1].State != "SIM PIN" || st[1].PinEnabled == nil || !*st[1].PinEnabled || st[1].PinRetries != 2 || st[1].PukRetries != 10 {
+	if !st[1].Present || st[1].State != "SIM PIN" || st[1].PinEnabled == nil || !*st[1].PinEnabled || st[1].PinRetries != 2 || st[1].PukRetries != 10 || !st[1].HasSession || st[1].SessionType != 2 {
 		t.Fatalf("unexpected card 1 status: %+v", st[1])
 	}
 
@@ -888,6 +889,222 @@ exit 1
 	gotByte, err := os.ReadFile(previewByteFile)
 	if err != nil || string(gotByte) != "79" {
 		t.Fatalf("expected single byte 0x79 ('y') written to lpac stdin, got %q err=%v", string(gotByte), err)
+	}
+}
+
+func TestParseConnectivityRoutesHyperOSRealFormat(t *testing.T) {
+	// Sanitized Android 17 HyperOS dumpsys connectivity excerpt featuring:
+	// - NOT_SUSPENDED & NOT_VPN capability tokens (must NOT be misread as SUSPENDED or VPN!)
+	// - Multi-network section with IMS + Cellular INTERNET + NetworkRequests block
+	dump := `Active default network: 118
+Current Networks:
+  NetworkAgentInfo{network{115} handle{490001} ni{[type: MOBILE_IMS[NR_SA], state: CONNECTED/CONNECTED, reason: (unspecified), extra: ims, failover: false, available: true, roaming: false]} Score(KeepConnected: 0) lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 2001:db8:1::1/64 ] DnsAddresses: [ /2001:db8:1::53 ] Routes: [ ]}} nc{[ Transports: CELLULAR Capabilities: IMS&NOT_METERED&TRUSTED&NOT_VPN&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED ]}}
+  NetworkAgentInfo{network{118} handle{490004} ni{[type: MOBILE[NR_SA], state: CONNECTED/CONNECTED, reason: (unspecified), extra: 3gnet, failover: false, available: true, roaming: false]} Score(50) lp{{InterfaceName: rmnet_data3 LinkAddresses: [ 10.77.88.99/30, 2001:db8:2::9/64 ] DnsAddresses: [ /198.51.100.1, /203.0.113.2, /2001:db8:53::1 ] Routes: [ 0.0.0.0/0 -> 10.77.88.100 rmnet_data3 mtu 1500 ]}} nc{[ Transports: CELLULAR Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VPN&VALIDATED&NOT_ROAMING&FOREGROUND&NOT_CONGESTED&NOT_SUSPENDED&NOT_VCN_MANAGED ]}}
+NetworkRequests:
+  NetworkRequest [ REQUEST id=12, [ Capabilities: INTERNET&NOT_RESTRICTED&TRUSTED&NOT_VCN_MANAGED ] ]
+`
+	rmnets := []rmnetInfo{
+		{Name: "rmnet_data1", Up: true, IPv6: "2001:db8:1::1"},
+		{Name: "rmnet_data3", Up: true, IPv4: "10.77.88.99", IPv6: "2001:db8:2::9"},
+	}
+	cell, ip4, ip6, apn, defIf, dns := parseConnectivityRoutesFull(dump, rmnets)
+	if cell != "rmnet_data3" || defIf != "rmnet_data3" {
+		t.Fatalf("NOT_SUSPENDED/NOT_VPN broke route parsing: cell=%q defIf=%q", cell, defIf)
+	}
+	if ip4 != "10.77.88.99" || ip6 != "2001:db8:2::9" || apn != "3gnet" {
+		t.Fatalf("unexpected cell details: ip4=%q ip6=%q apn=%q", ip4, ip6, apn)
+	}
+	if len(dns) != 3 || dns[0] != "198.51.100.1" || dns[2] != "2001:db8:53::1" {
+		t.Fatalf("unexpected cellular DNS list: %+v", dns)
+	}
+}
+
+func TestParseDumpsysIsubDualSim(t *testing.T) {
+	sample := `SubscriptionManagerService:
+  mDefaultDataSubId=1
+  mActiveDataSubId=1
+  mDefaultSmsSubId=2
+  Logical SIM slot 0: subId=1
+  Logical SIM slot 1: subId=2
+  Active subscriptions:
+    [SubscriptionInfoInternal: id=1 iccId=898601[****] simSlotIndex=0 displayName=SIM1 carrierName=CarrierA dataRoaming=0 mcc=460 mnc=01 countryIso=cn]
+    [SubscriptionInfoInternal: id=2 iccId=898600[****] simSlotIndex=1 displayName=SIM2 carrierName=CarrierB dataRoaming=1 mcc=460 mnc=00 countryIso=cn]
+`
+	snap := parseDumpsysIsub(sample)
+	if snap.SlotSubID[0] != 1 || snap.SlotSubID[1] != 2 || snap.ActiveDataSubID != 1 || snap.DefaultDataSubID != 1 || snap.DefaultSmsSubID != 2 {
+		t.Fatalf("unexpected isub slot mapping: %+v", snap)
+	}
+	if snap.Slots[0] == nil || snap.Slots[0].HomePLMN != "46001" || snap.Slots[0].DataRoaming == nil || *snap.Slots[0].DataRoaming {
+		t.Fatalf("unexpected slot 0 isub info: %+v", snap.Slots[0])
+	}
+	if snap.Slots[1] == nil || snap.Slots[1].HomePLMN != "46000" || snap.Slots[1].DataRoaming == nil || !*snap.Slots[1].DataRoaming {
+		t.Fatalf("unexpected slot 1 isub info: %+v", snap.Slots[1])
+	}
+}
+
+func TestNrArfcnBandPriority(t *testing.T) {
+	// n41 overlaps n38/n7 in 2496-2690 MHz -> must resolve to n41, not n38/n7
+	for _, arfcn := range []int{504990, 518598, 528000} {
+		if b, _ := nrArfcnToBandFreq(arfcn); b != 41 {
+			t.Fatalf("ARFCN %d should map to n41, got n%d", arfcn, b)
+		}
+	}
+	// n28 overlaps n20 in 758-803 MHz -> must resolve to n28
+	if b, _ := nrArfcnToBandFreq(155000); b != 28 {
+		t.Fatalf("ARFCN 155000 should map to n28, got n%d", b)
+	}
+	if b, _ := nrArfcnToBandFreq(720000); b != 79 {
+		t.Fatalf("ARFCN 720000 should map to n79, got n%d", b)
+	}
+}
+
+func TestGsm7BitSevenSeptetCRPadding(t *testing.T) {
+	// 3GPP TS 23.038: when septet count % 8 == 7, the spare 7 bits of the last octet MUST be CR (0x0D << 1 = 0x1A)
+	// instead of 0x00, otherwise receivers decode a trailing '@' character.
+	packed, septets, ok := encodeGsm7Bit("1234567")
+	if !ok || septets != 7 || len(packed) != 7 {
+		t.Fatalf("unexpected gsm7 result: ok=%v septets=%d len=%d", ok, septets, len(packed))
+	}
+	// Last byte top 7 bits must be 0x0D (CR), bit 0 is top bit of '7' (0x37 -> bit 6 is 0) => 0x1A
+	if (packed[6] >> 1) != 0x0d {
+		t.Fatalf("expected CR (0x0d) padding in top 7 bits of final octet, got 0x%02x", packed[6])
+	}
+}
+
+func TestHotspotTetheringMdnsAndQR(t *testing.T) {
+	// 1. Tethering dumpsys parser: ignore host MAC, extract client IP+MAC
+	tetherDump := `
+  Upstream: rmnet_data3
+  client: /192.168.43.1 (02:11:22:33:44:55) client: /192.168.43.101 (02:aa:bb:cc:dd:ee) client: /192.168.43.102 (02:de:ad:be:ef:01)
+`
+	ipByMac := map[string]string{}
+	hostByMac := map[string]string{}
+	parseTetheringDumpsysOutput(tetherDump, "02:11:22:33:44:55", "192.168.43.1", ipByMac, hostByMac)
+	if _, hasSelf := ipByMac["02:11:22:33:44:55"]; hasSelf {
+		t.Fatalf("host self MAC leaked into tethering clients: %+v", ipByMac)
+	}
+	if ipByMac["02:aa:bb:cc:dd:ee"] != "192.168.43.101" || ipByMac["02:de:ad:be:ef:01"] != "192.168.43.102" {
+		t.Fatalf("missing tethering clients: %+v", ipByMac)
+	}
+
+	// 2. mDNS PTR query & response parsing for iPhone hostname
+	q := buildMdnsPTRQuery(net.ParseIP("192.168.43.101"))
+	if len(q) < 20 {
+		t.Fatalf("mDNS PTR query too short: %d", len(q))
+	}
+	// Construct synthetic mDNS PTR answer: 101.43.168.192.in-addr.arpa -> iPhone-16.local
+	resp := []byte{
+		0x00, 0x00, 0x84, 0x00, // QR=1, AA=1
+		0x00, 0x00, // QDCOUNT=0
+		0x00, 0x01, // ANCOUNT=1
+		0x00, 0x00, 0x00, 0x00,
+	}
+	// Owner name: 3 "101" 2 "43" 3 "168" 3 "192" 7 "in-addr" 4 "arpa" 0
+	for _, lbl := range []string{"101", "43", "168", "192", "in-addr", "arpa"} {
+		resp = append(resp, byte(len(lbl)))
+		resp = append(resp, []byte(lbl)...)
+	}
+	resp = append(resp, 0)
+	// TYPE=PTR(12), CLASS=IN(1), TTL=120
+	resp = append(resp, 0x00, 0x0c, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78)
+	rdata := []byte{9}
+	rdata = append(rdata, []byte("iPhone-16")...)
+	rdata = append(rdata, 5)
+	rdata = append(rdata, []byte("local")...)
+	rdata = append(rdata, 0)
+	resp = append(resp, byte(len(rdata)>>8), byte(len(rdata)&0xff))
+	resp = append(resp, rdata...)
+	if host := parseMdnsPTRResponse(resp); host != "iPhone-16" {
+		t.Fatalf("expected iPhone-16 from mDNS PTR response, got %q", host)
+	}
+
+	// 3. Pure-Go QR PNG generation (must be valid PNG starting with 0x89 'P' 'N' 'G')
+	b64, err := encodeQRPNGBase64("WIFI:T:WPA;S:TestAP;P:TestPass123;;", 4)
+	if err != nil || len(b64) < 100 {
+		t.Fatalf("QR PNG generation failed: err=%v len=%d", err, len(b64))
+	}
+	if !strings.HasPrefix(b64, "iVBORw0KGgo") {
+		t.Fatalf("QR PNG base64 missing PNG magic prefix: %.20s", b64)
+	}
+}
+
+func TestSlotSubIDFilterNeverMixesDualSim(t *testing.T) {
+	f0 := buildSlotSubIDFilter(0, []string{"1"}, []string{"2"})
+	f1 := buildSlotSubIDFilter(1, []string{"2"}, []string{"1"})
+	if !strings.Contains(f0, "sub_id IN (1)") || strings.Contains(f0, "1=1") {
+		t.Fatalf("unexpected slot 0 filter: %q", f0)
+	}
+	if f1 != "sub_id IN (2)" {
+		t.Fatalf("slot 1 filter must strictly match sub_id 2 without NULL/0 leakage: %q", f1)
+	}
+	// Missing sub_id on slot 1 must NEVER fall back to 1=1
+	if fEmpty := buildSlotSubIDFilter(1, nil, []string{"1"}); fEmpty != "1=0" {
+		t.Fatalf("slot 1 with unknown sub_id must return 1=0, got %q", fEmpty)
+	}
+}
+
+func TestRatClassificationPureLTEvsNSAvs5GASA(t *testing.T) {
+	// Case 1: Pure LTE SIM2 (B3 EARFCN 1850) with stale/rogue NR signal in telephony registry -> MUST stay pure LTE, no NR carrier!
+	staleReg := `
+  Phone Id=1
+    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mChannelNumber=1850, mCellBandwidths=[20000], mOperatorAlphaLong=CarrierB, getRilVoiceRadioTechnology=14(LTE), getRilDataRadioTechnology=14(LTE), rRplmn=46000}
+    mSignalStrength=SignalStrength:{mLte=CellSignalStrengthLte: rssi=-61 rsrp=-85 rsrq=-7 rssnr=15,mNr=CellSignalStrengthNr:{ ssRsrp = -90 ssRsrq = -11 ssSinr = 18 },primary=CellSignalStrengthLte}
+    mDataConnectionState=0
+`
+	phones := parseTelephonyRegistry(staleReg)
+	p1 := phones[1]
+	if p1.Tech != "LTE" {
+		t.Fatalf("expected LTE tech, got %q", p1.Tech)
+	}
+	for _, c := range p1.Carriers {
+		if c["rat"] == "NR" {
+			t.Fatalf("pure LTE B3 slot must NOT fabricate NR carrier from stale ssRsrp: %+v", p1.Carriers)
+		}
+	}
+
+	// Case 2: QMI DSDS cross-slot guard — LTE serving cell with stale NR ARFCN list must NOT leak NR carriers
+	stPureLTE := &qmiLiveStatus{
+		OK: true,
+		RfBands: []qmiRfBandEntry{
+			{Radio: nasRadioLTE, BandEnum: 122, Channel: 1850, HasBW: true, BWCode: 5},
+		},
+		Arfcn: qmiArfcnList{HasNrRRC: true, NrRRC: 0, NrServing: []uint32{627264}},
+	}
+	buildEffectiveQmiCarriers(stPureLTE)
+	if stPureLTE.NrCACount != 0 || stPureLTE.LteCACount != 1 {
+		t.Fatalf("pure LTE slot leaked NR from stale Arfcn: nr=%d lte=%d carriers=%+v", stPureLTE.NrCACount, stPureLTE.LteCACount, stPureLTE.Carriers)
+	}
+
+	// Case 3: Real 5G NSA (LTE anchor + active NR SCG) -> both LTE and NR preserved, summary is EN-DC (never 5G-A)
+	stNSA := &qmiLiveStatus{
+		OK: true,
+		RfBands: []qmiRfBandEntry{
+			{Radio: nasRadioLTE, BandEnum: 122, Channel: 1850, HasBW: true, BWCode: 5},
+			{Radio: nasRadio5GNR, BandEnum: 269, Channel: 627264, HasBW: true, BWCode: 17},
+		},
+	}
+	buildEffectiveQmiCarriers(stNSA)
+	if stNSA.NrCACount != 1 || stNSA.LteCACount != 1 || !strings.Contains(stNSA.CASummary, "EN-DC") {
+		t.Fatalf("real NSA broken: nr=%d lte=%d summary=%q", stNSA.NrCACount, stNSA.LteCACount, stNSA.CASummary)
+	}
+}
+
+func TestEuiccFakeIPAndNAT64Guard(t *testing.T) {
+	// For verified hostnames (strict TLS+SNI), Clash/Mihomo Fake-IP & NAT64 must be allowed
+	for _, okIP := range []string{"8.8.8.8", "198.18.0.5", "198.19.255.1", "fc00::1234", "64:ff9b::0808:0808"} {
+		if !isAllowedEuiccDialIP(net.ParseIP(okIP), true) {
+			t.Fatalf("expected hostname dial IP %s to be allowed", okIP)
+		}
+	}
+	// Bare IP literals must NEVER allow Fake-IP
+	if isAllowedEuiccDialIP(net.ParseIP("198.18.0.5"), false) || isAllowedEuiccDialIP(net.ParseIP("fc00::1234"), false) {
+		t.Fatal("bare IP literal must not allow Fake-IP")
+	}
+	// Loopback, RFC1918 LAN, Link-Local, and fd00::/8 private ULA must ALWAYS be blocked
+	for _, badIP := range []string{"127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "169.254.1.1", "::1", "fe80::1", "fd00::1", "fd12:3456::1"} {
+		if isAllowedEuiccDialIP(net.ParseIP(badIP), true) {
+			t.Fatalf("expected private/local IP %s to be blocked even for hostname", badIP)
+		}
 	}
 }
 

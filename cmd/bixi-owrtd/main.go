@@ -184,19 +184,25 @@ func updateModulePropDesc(status string) {
 	if err != nil {
 		return
 	}
-	baseDesc := "OpenWrt-KSU (OpenWrt 25.12.7 + Aurora 1.4.0 + Qualcomm 5G-A dashboard, zero-leak container, preserves hardware GREEN/Locked)."
-	newLine := fmt.Sprintf("description=%s [%s]", baseDesc, status)
+	fallbackDesc := "OpenWrt-KSU (OpenWrt 25.12.7 + Aurora 1.4.0 + Qualcomm 5G-A dashboard, zero-leak container, preserves hardware GREEN/Locked)."
 	lines := strings.Split(string(raw), "\n")
 	replaced := false
 	for i, ln := range lines {
 		if strings.HasPrefix(ln, "description=") {
-			lines[i] = newLine
+			cur := strings.TrimSpace(strings.TrimPrefix(ln, "description="))
+			if idx := strings.LastIndex(cur, " ["); idx > 0 && strings.HasSuffix(cur, "]") {
+				cur = strings.TrimSpace(cur[:idx])
+			}
+			if cur == "" {
+				cur = fallbackDesc
+			}
+			lines[i] = fmt.Sprintf("description=%s [%s]", cur, status)
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		lines = append(lines, newLine)
+		lines = append(lines, fmt.Sprintf("description=%s [%s]", fallbackDesc, status))
 	}
 	tmp := propPath + ".tmp"
 	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0o644); err == nil {
@@ -326,11 +332,13 @@ func (d *daemonSupervisor) run() int {
 
 	rootfs := filepath.Join(d.baseDir, "rootfs")
 
-	// Background hotspot/LAN watcher, DNS hot-refresh, accel auto-rebind & idle shutdown timer
+	// Adaptive power-saving background watcher:
+	// 12s when hotspot or active host accel is running; 30s when idle to minimize standby wakeups.
 	go func() {
-		ticker := time.NewTicker(8 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
+		interval := 12 * time.Second
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		for range timer.C {
 			d.mu.Lock()
 			stopping := d.stopping
 			d.mu.Unlock()
@@ -338,12 +346,18 @@ func (d *daemonSupervisor) run() int {
 				return
 			}
 			if !isRootfsInstalled(rootfs) {
+				timer.Reset(30 * time.Second)
 				continue
 			}
 			syncResolvConf(rootfs)
-			d.bridge.syncAccelRuntime()
-			rt := d.bridge.syncHotspotFiles()
-			d.bridge.tickHotspotIdle()
+			hasAccel := d.bridge.hasActiveAccelFeatures()
+			if hasAccel {
+				d.bridge.syncAccelRuntime()
+			}
+			rt, _, _ := d.bridge.syncHotspotFiles()
+			if rt.Active {
+				d.bridge.tickHotspotIdle()
+			}
 			cfg := loadRuntimeConfig(d.baseDir)
 			wantIP := ""
 			if cfg.ListenLAN && rt.Active && rt.IP != "" {
@@ -358,6 +372,12 @@ func (d *daemonSupervisor) run() int {
 				default:
 				}
 			}
+			if rt.Active || hasAccel {
+				interval = 12 * time.Second
+			} else {
+				interval = 30 * time.Second
+			}
+			timer.Reset(interval)
 		}
 	}()
 
@@ -380,7 +400,7 @@ func (d *daemonSupervisor) run() int {
 		}
 
 		cfg := loadRuntimeConfig(d.baseDir)
-		rt := d.bridge.syncHotspotFiles()
+		rt, _, _ := d.bridge.syncHotspotFiles()
 		lanIP := ""
 		if cfg.ListenLAN && rt.Active && rt.IP != "" {
 			lanIP = rt.IP
@@ -490,6 +510,11 @@ func buildStatusObj(baseDir string) map[string]any {
 	cAlive := pidAlive(cpid)
 	installed := isRootfsInstalled(rootfs)
 	bootstrapping := isLockHeld(filepath.Join(runDir, "bootstrap.lock"))
+	bsStatus := readJSONMap(filepath.Join(runDir, "bootstrap.status"))
+	if bsStatus != nil && !bootstrapping && jsonStr(bsStatus["state"]) == "running" {
+		bsStatus["state"] = "error"
+		bsStatus["error"] = "bootstrap process exited unexpectedly"
+	}
 	pwdEmpty := installed && isRootPasswordEmpty(rootfs)
 	sockReady := false
 	if st, err := os.Stat(filepath.Join(runDir, "bridge.sock")); err == nil && (st.Mode()&os.ModeSocket != 0) {
@@ -504,6 +529,7 @@ func buildStatusObj(baseDir string) map[string]any {
 		"ok":                  true,
 		"installed":           installed,
 		"bootstrapping":       bootstrapping,
+		"bootstrap_status":    bsStatus,
 		"root_password_empty": pwdEmpty,
 		"daemon_running":      dAlive,
 		"daemon_pid":          dpid,
@@ -574,6 +600,59 @@ func startDaemonBg(baseDir string) error {
 		if devNull != nil {
 			devNull.Close()
 		}
+		return err
+	}
+	detachPidFromAppCgroup(cmd.Process.Pid)
+	logFile.Close()
+	if devNull != nil {
+		devNull.Close()
+	}
+	return nil
+}
+
+func startBootstrapBg(baseDir string, fresh bool, mirror string, noStart bool, offline bool) error {
+	runDir := filepath.Join(baseDir, "run")
+	_ = os.MkdirAll(runDir, 0o750)
+	if isLockHeld(filepath.Join(runDir, "bootstrap.lock")) {
+		return fmt.Errorf("another bootstrap is already running")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		self = filepath.Join(baseDir, "bin", "bixi-owrtd")
+	}
+	logPath := filepath.Join(runDir, "bootstrap.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	devNull, _ := os.Open(os.DevNull)
+	args := []string{"--base", baseDir, "bootstrap"}
+	if fresh {
+		args = append(args, "--fresh")
+	}
+	if mirror != "" {
+		args = append(args, "--mirror", mirror)
+	}
+	if noStart {
+		args = append(args, "--no-start")
+	}
+	if offline {
+		args = append(args, "--offline")
+	}
+	writeBootstrapStatus(baseDir, "running", "starting", "", time.Now().Unix())
+	cmd := exec.Command(self, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if devNull != nil {
+		cmd.Stdin = devNull
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		if devNull != nil {
+			devNull.Close()
+		}
+		writeBootstrapStatus(baseDir, "error", "failed", err.Error(), time.Now().Unix())
 		return err
 	}
 	detachPidFromAppCgroup(cmd.Process.Pid)
@@ -676,12 +755,13 @@ func main() {
 			}
 		}
 		rmnets := scanRmnetIfaces()
-		dataIface, _, _, dataApn, defIface := detectActiveCellularWithDefault(rmnets)
+		dataIface, _, _, dataApn, defIface, dataDNS := detectActiveCellularWithDefault(rmnets)
 		out := map[string]any{
 			"imeis":         imeis,
 			"data_iface":    dataIface,
 			"default_iface": defIface,
 			"data_apn":      dataApn,
+			"data_dns":      dataDNS,
 			"rmnets":        rmnets,
 			"slot0":         b.handleLockGet(0),
 			"slot1":         b.handleLockGet(1),
@@ -725,7 +805,16 @@ func main() {
 		mirror := fs.String("mirror", "", "Optional custom OpenWrt rootfs tarball URL")
 		noStart := fs.Bool("no-start", false, "Do not auto-start daemon after bootstrap")
 		offline := fs.Bool("offline", false, "Skip online apk package checks during in-place upgrade")
+		bg := fs.Bool("bg", false, "Detach and run bootstrap in background (immune to Android app cgroup freezer)")
 		_ = fs.Parse(rest)
+		if *bg {
+			if err := startBootstrapBg(*baseDir, *fresh, *mirror, *noStart, *offline); err != nil {
+				fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("bootstrap started in background")
+			return
+		}
 		lockFile, err := acquireFileLock(filepath.Join(*baseDir, "run", "bootstrap.lock"), true)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "ERROR: another bootstrap is already running")

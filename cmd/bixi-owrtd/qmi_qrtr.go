@@ -1629,9 +1629,21 @@ func parseQmiServingSystem(resp *qmiMessage) qmiServingSnap {
 	s.Registration = v[0]
 	s.PSAttach = v[2]
 	s.Radios = append([]uint8(nil), v[5:5+n]...)
-	if r, ok := resp.tlv(0x10); ok && len(r) >= 1 && r[0] <= 1 {
+	if r, ok := resp.tlv(0x10); ok && len(r) >= 1 {
 		s.HasRoaming = true
-		s.Roaming = (r[0] == 0) // QMI: 0 = roaming, 1 = home
+		s.Roaming = (r[0] != 1) // QMI: 1 = home, 0/2+ = roaming / partner
+	}
+	if !s.HasRoaming {
+		if rl, ok := resp.tlv(0x1c); ok && len(rl) >= 3 {
+			cnt := int(rl[0])
+			for i := 0; i < cnt && 1+i*2+2 <= len(rl); i++ {
+				ind := rl[1+i*2+1]
+				s.HasRoaming = true
+				if ind != 1 {
+					s.Roaming = true
+				}
+			}
+		}
 	}
 	if p, ok := resp.tlv(0x12); ok && len(p) >= 5 {
 		mcc := binary.LittleEndian.Uint16(p[0:2])
@@ -1679,16 +1691,8 @@ func parseQmiSystemInfo(resp *qmiMessage) qmiSysInfoSnap {
 			s.LteTAC = uint32(binary.LittleEndian.Uint16(v[27:29]))
 		}
 	}
-	if v, ok := resp.tlv(0x4b); ok && len(v) >= 29 {
-		if v[11] != 0 {
-			s.HasNrCellID = true
-			s.NrCellID = binary.LittleEndian.Uint32(v[12:16])
-		}
-		if v[26] != 0 {
-			s.HasNrTAC = true
-			s.NrTAC = uint32(binary.LittleEndian.Uint16(v[27:29]))
-		}
-	}
+	// Note: TLV 0x4B (NR5G System Info) has a different binary layout from LTE TLV 0x19;
+	// NR TAC/PCI/ARFCN are read from explicit TLVs 0x50/0x54/0x60 and CellLocationInfo (0x0043).
 	if v, ok := resp.tlv(0x50); ok && len(v) == 3 {
 		s.HasNrTAC = true
 		s.NrTAC = (uint32(v[0]) << 16) | (uint32(v[1]) << 8) | uint32(v[2])
@@ -1883,39 +1887,41 @@ func parseQmiLteCphyCaInfo(resp *qmiMessage) []qmiLteCaCell {
 func parseQmiSignalInfo(resp *qmiMessage) qmiSignalSnap {
 	var out qmiSignalSnap
 	if lte, ok := resp.tlv(0x14); ok && len(lte) >= 6 {
-		rssi := int(int8(lte[0]))
-		if rssi >= -127 && rssi <= -1 {
-			out.LteRSSI = &rssi
-		}
-		rsrq := int(int8(lte[1]))
-		if rsrq >= -45 && rsrq <= 0 {
-			out.LteRSRQ = &rsrq
-		}
 		rsrp := int(int16(binary.LittleEndian.Uint16(lte[2:4])))
+		// Only accept LTE RSSI/RSRQ/SINR when RSRP itself is a valid measurement (not -32768 sentinel).
 		if rsrp >= -156 && rsrp <= -30 {
 			out.LteRSRP = &rsrp
-		}
-		snrRaw := int(int16(binary.LittleEndian.Uint16(lte[4:6])))
-		if snrRaw >= -300 && snrRaw <= 500 {
-			v := float64(snrRaw) / 10.0
-			out.LteSINR = &v
+			rssi := int(int8(lte[0]))
+			if rssi >= -127 && rssi <= -1 {
+				out.LteRSSI = &rssi
+			}
+			rsrq := int(int8(lte[1]))
+			if rsrq >= -45 && rsrq <= 0 {
+				out.LteRSRQ = &rsrq
+			}
+			snrRaw := int(int16(binary.LittleEndian.Uint16(lte[4:6])))
+			if snrRaw >= -300 && snrRaw <= 500 {
+				v := float64(snrRaw) / 10.0
+				out.LteSINR = &v
+			}
 		}
 	}
 	if nr, ok := resp.tlv(0x17); ok && len(nr) >= 4 {
 		rsrp := int(int16(binary.LittleEndian.Uint16(nr[0:2])))
+		// Guard against modem sentinel RSRP (-32768 / 0x8000) paired with zeroed SINR/RSRQ on pure LTE.
 		if rsrp >= -156 && rsrp <= -30 {
 			out.NrRSRP = &rsrp
-		}
-		snrRaw := int(int16(binary.LittleEndian.Uint16(nr[2:4])))
-		if snrRaw >= -300 && snrRaw <= 500 {
-			v := float64(snrRaw) / 10.0
-			out.NrSINR = &v
-		}
-	}
-	if ext, ok := resp.tlv(0x18); ok && len(ext) >= 2 {
-		rsrq := int(int16(binary.LittleEndian.Uint16(ext[0:2])))
-		if rsrq >= -50 && rsrq <= 10 {
-			out.NrRSRQ = &rsrq
+			snrRaw := int(int16(binary.LittleEndian.Uint16(nr[2:4])))
+			if snrRaw >= -300 && snrRaw <= 500 {
+				v := float64(snrRaw) / 10.0
+				out.NrSINR = &v
+			}
+			if ext, ok2 := resp.tlv(0x18); ok2 && len(ext) >= 2 {
+				rsrq := int(int16(binary.LittleEndian.Uint16(ext[0:2])))
+				if rsrq >= -50 && rsrq <= 10 {
+					out.NrRSRQ = &rsrq
+				}
+			}
 		}
 	}
 	return out
@@ -1937,7 +1943,7 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 		for i := 0; i < nCells && 19+i*10+10 <= len(l); i++ {
 			off := 19 + i*10
 			pci := binary.LittleEndian.Uint16(l[off : off+2])
-			if pci == out.LtePCI {
+			if pci == out.LtePCI || pci > 503 {
 				continue
 			}
 			rsrq := float64(int16(binary.LittleEndian.Uint16(l[off+2:off+4]))) / 10.0
@@ -1948,8 +1954,12 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 				"pci":    int(pci),
 				"arfcn":  int(earfcn),
 				"earfcn": int(earfcn),
-				"rsrp":   rsrp,
-				"rsrq":   rsrq,
+			}
+			if rsrp >= -156 && rsrp <= -30 {
+				nb["rsrp"] = rsrp
+			}
+			if rsrq >= -45 && rsrq <= 5 {
+				nb["rsrq"] = rsrq
 			}
 			if band > 0 {
 				nb["band"] = band
@@ -1978,19 +1988,26 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 				pci := binary.LittleEndian.Uint16(inter[pos : pos+2])
 				rsrq := float64(int16(binary.LittleEndian.Uint16(inter[pos+2:pos+4]))) / 10.0
 				rsrp := float64(int16(binary.LittleEndian.Uint16(inter[pos+4:pos+6]))) / 10.0
+				pos += 10
+				if pci > 503 {
+					continue
+				}
 				nb := map[string]any{
 					"rat":    "lte",
 					"pci":    int(pci),
 					"arfcn":  int(earfcn),
 					"earfcn": int(earfcn),
-					"rsrp":   rsrp,
-					"rsrq":   rsrq,
+				}
+				if rsrp >= -156 && rsrp <= -30 {
+					nb["rsrp"] = rsrp
+				}
+				if rsrq >= -45 && rsrq <= 5 {
+					nb["rsrq"] = rsrq
 				}
 				if band > 0 {
 					nb["band"] = band
 				}
 				out.Neighbors = append(out.Neighbors, nb)
-				pos += 10
 			}
 		}
 	}
@@ -1998,13 +2015,22 @@ func parseQmiCellLocationInfo(resp *qmiMessage) qmiCellLocSnap {
 		out.NrARFCN = binary.LittleEndian.Uint32(a)
 	}
 	if nr, ok := resp.tlv(0x2f); ok && len(nr) >= 22 {
-		out.HasNR = true
-		out.NrTAC = (uint32(nr[3]) << 16) | (uint32(nr[4]) << 8) | uint32(nr[5])
-		out.NrGCI = binary.LittleEndian.Uint64(nr[6:14])
-		out.NrPCI = binary.LittleEndian.Uint16(nr[14:16])
-		out.NrRSRQ = float64(int16(binary.LittleEndian.Uint16(nr[16:18]))) / 10.0
-		out.NrRSRP = float64(int16(binary.LittleEndian.Uint16(nr[18:20]))) / 10.0
-		out.NrSNR = float64(int16(binary.LittleEndian.Uint16(nr[20:22]))) / 10.0
+		nrTAC := (uint32(nr[3]) << 16) | (uint32(nr[4]) << 8) | uint32(nr[5])
+		nrGCI := binary.LittleEndian.Uint64(nr[6:14])
+		nrPCI := binary.LittleEndian.Uint16(nr[14:16])
+		nrRSRQ := float64(int16(binary.LittleEndian.Uint16(nr[16:18]))) / 10.0
+		nrRSRP := float64(int16(binary.LittleEndian.Uint16(nr[18:20]))) / 10.0
+		nrSNR := float64(int16(binary.LittleEndian.Uint16(nr[20:22]))) / 10.0
+		hasValidNrSig := nrRSRP >= -156 && nrRSRP <= -30
+		if nrPCI <= 1007 && (out.NrARFCN > 0 || nrGCI > 0 || hasValidNrSig) {
+			out.HasNR = true
+			out.NrTAC = nrTAC
+			out.NrGCI = nrGCI
+			out.NrPCI = nrPCI
+			out.NrRSRQ = nrRSRQ
+			out.NrRSRP = nrRSRP
+			out.NrSNR = nrSNR
+		}
 	}
 	return out
 }
@@ -2108,21 +2134,27 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 		rows = append(rows, c)
 	}
 
-	// 2. LTE Cphy CA Info (0x00AC): only merge when LTE is actually active (prevents stale 0x00AC PCell
-	// from turning pure 5G SA into false 5G NSA).
-	lteServingActive := seenFirstLTE
-	if !lteServingActive && st.Serving.Valid {
+	// Determine serving radio activity symmetrically for LTE and NR so DSDS stale
+	// 0x00AC (LTE CA) or 0x00D2 (NR ARFCN) info never leaks across slots.
+	servingHasLTE := false
+	servingHasNR := false
+	if st.Serving.Valid {
 		for _, r := range st.Serving.Radios {
 			if r == nasRadioLTE {
-				lteServingActive = true
-				break
+				servingHasLTE = true
+			} else if r == nasRadio5GNR {
+				servingHasNR = true
 			}
 		}
 	}
-	if !lteServingActive && st.Arfcn.HasLteRRC && st.Arfcn.LteRRC == 3 {
+
+	// 2. LTE Cphy CA Info (0x00AC): only merge when LTE is actually active (prevents stale 0x00AC PCell
+	// from turning pure 5G SA into false 5G NSA).
+	lteServingActive := seenFirstLTE || servingHasLTE
+	if !lteServingActive && st.Arfcn.HasLteRRC && (st.Arfcn.LteRRC == 4 || st.Arfcn.LteRRC == 3) {
 		lteServingActive = true
 	}
-	if !lteServingActive && !seenFirstNR && len(st.Arfcn.NrServing) == 0 {
+	if !lteServingActive && !seenFirstNR && !servingHasNR && len(st.Arfcn.NrServing) == 0 {
 		lteServingActive = true
 	}
 	if lteServingActive {
@@ -2189,52 +2221,64 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 		}
 	}
 
-	// 3. NR Serving ARFCN List (0x00D2 TLV 0x1C): append any NR-CA carriers absent from 0x0031
-	for _, arfcn := range st.Arfcn.NrServing {
-		ch := int(arfcn)
-		bandNum, freqMHz := nrArfcnToBandFreq(ch)
-		var existing map[string]any
-		for _, r := range rows {
-			if r["rat"] == "NR" && jsonInt(r["arfcn"], -1) == ch {
-				existing = r
-				break
+	// 3. NR Serving ARFCN List (0x00D2 TLV 0x1C): gate with nrServingActive so a pure LTE
+	// SIM (especially DSDS secondary SIM on LTE B3) never inherits stale NR carriers.
+	// Note: genuine 5G NSA is preserved because an active NR SCG sets either seenFirstNR,
+	// servingHasNR, Signal.NrRSRP != nil, CellLoc.HasNR, or active NR RRC (Connected/Inactive).
+	nrServingActive := seenFirstNR || servingHasNR || st.CellLoc.HasNR ||
+		st.Signal.NrRSRP != nil ||
+		(st.Arfcn.HasNrRRC && (st.Arfcn.NrRRC == 2 || st.Arfcn.NrRRC == 3)) ||
+		(st.Phy.HasRadio && st.Phy.Radio == nasRadio5GNR)
+	if !nrServingActive && !lteServingActive && len(st.Arfcn.NrServing) > 0 {
+		nrServingActive = true
+	}
+	if nrServingActive {
+		for _, arfcn := range st.Arfcn.NrServing {
+			ch := int(arfcn)
+			bandNum, freqMHz := nrArfcnToBandFreq(ch)
+			var existing map[string]any
+			for _, r := range rows {
+				if r["rat"] == "NR" && jsonInt(r["arfcn"], -1) == ch {
+					existing = r
+					break
+				}
 			}
-		}
-		if existing != nil {
-			if existing["freq_mhz"] == nil && freqMHz > 0 {
-				existing["freq_mhz"] = freqMHz
+			if existing != nil {
+				if existing["freq_mhz"] == nil && freqMHz > 0 {
+					existing["freq_mhz"] = freqMHz
+				}
+				if jsonInt(existing["band"], 0) == 0 && bandNum > 0 {
+					existing["band"] = bandNum
+					existing["band_name"] = fmt.Sprintf("n%d", bandNum)
+				}
+				continue
 			}
-			if jsonInt(existing["band"], 0) == 0 && bandNum > 0 {
-				existing["band"] = bandNum
-				existing["band_name"] = fmt.Sprintf("n%d", bandNum)
+			c := map[string]any{
+				"rat":   "NR",
+				"band":  bandNum,
+				"arfcn": ch,
+				"state": "active",
 			}
-			continue
-		}
-		c := map[string]any{
-			"rat":   "NR",
-			"band":  bandNum,
-			"arfcn": ch,
-			"state": "active",
-		}
-		if bandNum > 0 {
-			c["band_name"] = fmt.Sprintf("n%d", bandNum)
-		}
-		if freqMHz > 0 {
-			c["freq_mhz"] = freqMHz
-		}
-		if len(rows) == 0 {
-			if primaryNrPCI != nil {
-				c["pci"] = *primaryNrPCI
+			if bandNum > 0 {
+				c["band_name"] = fmt.Sprintf("n%d", bandNum)
 			}
-			if phyBwMHz != nil {
-				c["bw_mhz"] = *phyBwMHz
+			if freqMHz > 0 {
+				c["freq_mhz"] = freqMHz
 			}
+			if !seenFirstNR && len(rows) == 0 {
+				if primaryNrPCI != nil {
+					c["pci"] = *primaryNrPCI
+				}
+				if phyBwMHz != nil {
+					c["bw_mhz"] = *phyBwMHz
+				}
+			}
+			rows = append(rows, c)
 		}
-		rows = append(rows, c)
 	}
 
 	// 4. Fallback single NR carrier from 0x0043/0x004D/0x0148 when 0x0031/0x00D2 returned nothing
-	if len(rows) == 0 && (st.CellLoc.HasNR || st.SysInfo.HasNrARFCN || (st.Phy.HasRadio && st.Phy.Radio == nasRadio5GNR)) {
+	if len(rows) == 0 && nrServingActive && (st.CellLoc.HasNR || st.SysInfo.HasNrARFCN || (st.Phy.HasRadio && st.Phy.Radio == nasRadio5GNR)) {
 		ch := int(st.CellLoc.NrARFCN)
 		if ch == 0 && st.SysInfo.HasNrARFCN {
 			ch = int(st.SysInfo.NrARFCN)
@@ -2263,10 +2307,11 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 		rows = append(rows, c)
 	}
 
-	// Assign PCC / SCC1 / SCC2 roles and compute CA counts & total bandwidth
+	// Assign PCC / SCC1 / SCC2 roles and compute per-RAT CA counts & bandwidth totals separately
 	nrIdx, lteIdx := 0, 0
-	var totalBw float64
+	var nrTotalBw, lteTotalBw, totalBw float64
 	for _, r := range rows {
+		bw, hasBw := r["bw_mhz"].(float64)
 		if r["rat"] == "NR" {
 			if nrIdx == 0 {
 				r["role"] = "PCC"
@@ -2274,6 +2319,9 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 				r["role"] = fmt.Sprintf("SCC%d", nrIdx)
 			}
 			nrIdx++
+			if hasBw && bw > 0 {
+				nrTotalBw += bw
+			}
 		} else if r["rat"] == "LTE" {
 			if lteIdx == 0 {
 				r["role"] = "PCC"
@@ -2281,29 +2329,45 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 				r["role"] = fmt.Sprintf("SCC%d", lteIdx)
 			}
 			lteIdx++
+			if hasBw && bw > 0 {
+				lteTotalBw += bw
+			}
 		}
-		if bw, ok := r["bw_mhz"].(float64); ok && bw > 0 {
+		if hasBw && bw > 0 {
 			totalBw += bw
 		}
 	}
 
 	st.Carriers = rows
 	st.NrCACount = nrIdx
-	if len(st.Arfcn.NrServing) > st.NrCACount {
+	if nrServingActive && len(st.Arfcn.NrServing) > st.NrCACount {
 		st.NrCACount = len(st.Arfcn.NrServing)
 	}
 	st.LteCACount = lteIdx
-	st.TotalBwMHz = totalBw
+	if st.NrCACount > 0 && st.LteCACount == 0 {
+		st.TotalBwMHz = nrTotalBw
+	} else if st.LteCACount > 0 && st.NrCACount == 0 {
+		st.TotalBwMHz = lteTotalBw
+	} else {
+		st.TotalBwMHz = totalBw
+	}
 
-	if st.NrCACount >= 2 {
-		if totalBw > 0 {
-			st.CASummary = fmt.Sprintf("%dCC NR-CA · %.0f MHz", st.NrCACount, totalBw)
+	if st.NrCACount >= 2 && st.LteCACount == 0 {
+		if nrTotalBw > 0 {
+			st.CASummary = fmt.Sprintf("%dCC NR-CA · %.0f MHz", st.NrCACount, nrTotalBw)
 		} else {
 			st.CASummary = fmt.Sprintf("%dCC NR-CA", st.NrCACount)
 		}
-	} else if st.LteCACount >= 2 {
+	} else if st.NrCACount >= 1 && st.LteCACount >= 1 {
+		// 5G NSA (EN-DC): show accurate EN-DC carrier mix without calling it 5G-A or adding LTE BW into NR-CA
 		if totalBw > 0 {
-			st.CASummary = fmt.Sprintf("%dCC LTE-CA · %.0f MHz", st.LteCACount, totalBw)
+			st.CASummary = fmt.Sprintf("EN-DC (%dNR+%dLTE) · %.0f MHz", st.NrCACount, st.LteCACount, totalBw)
+		} else {
+			st.CASummary = fmt.Sprintf("EN-DC (%dNR+%dLTE)", st.NrCACount, st.LteCACount)
+		}
+	} else if st.LteCACount >= 2 {
+		if lteTotalBw > 0 {
+			st.CASummary = fmt.Sprintf("%dCC LTE-CA · %.0f MHz", st.LteCACount, lteTotalBw)
 		} else {
 			st.CASummary = fmt.Sprintf("%dCC LTE-CA", st.LteCACount)
 		}

@@ -33,6 +33,9 @@ type androidPhoneSnap struct {
 	SimState          string // ready, locked, absent, unknown
 	Operator          string
 	PLMN              string
+	HomePLMN          string
+	DataRoamingCfg    *bool
+	ImsRegistered     *bool
 	VoiceReg          int
 	DataReg           int
 	DataConnState     int
@@ -133,12 +136,13 @@ func detectAndroidDNS() []string {
 	for _, k := range []string{"net.dns1", "net.dns2", "net.dns3", "net.dns4"} {
 		add(getprop(k))
 	}
-	// Also parse active DNS from dumpsys connectivity if net.dns* empty
+	// Also parse active DNS from live dumpsys connectivity section if net.dns* empty
 	if len(out) == 0 {
 		rc, txt, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "connectivity")
 		if rc == 0 {
+			live := extractActiveConnectivitySection(txt)
 			re := regexp.MustCompile(`DnsAddresses:\s*\[\s*([^\]]+)\]`)
-			for _, m := range re.FindAllStringSubmatch(txt, 4) {
+			for _, m := range re.FindAllStringSubmatch(live, 4) {
 				for _, tok := range strings.Split(m[1], ",") {
 					add(strings.TrimPrefix(strings.TrimSpace(tok), "/"))
 				}
@@ -149,6 +153,7 @@ func detectAndroidDNS() []string {
 }
 
 // nrArfcnToBandFreq converts 5G NR ARFCN to approximate (band, freqMHz) for common global/China NR bands.
+// Overlapping ranges prioritize widely deployed bands in China/APAC (n41 over n38/n7, n28 over n20, n78 over n48/n77).
 func nrArfcnToBandFreq(arfcn int) (int, float64) {
 	if arfcn <= 0 {
 		return 0, 0
@@ -173,26 +178,24 @@ func nrArfcnToBandFreq(arfcn int) (int, float64) {
 		band = 3
 	case arfcn >= 173800 && arfcn <= 178800:
 		band = 5
-	case arfcn >= 524000 && arfcn <= 538000:
-		band = 7
 	case arfcn >= 185000 && arfcn <= 192000:
 		band = 8
 	case arfcn >= 145800 && arfcn <= 149200:
 		band = 12
+	case arfcn >= 151600 && arfcn <= 160600:
+		band = 28 // must precede n20 (158200..164200) for 700 MHz CBN/CMCC n28
 	case arfcn >= 158200 && arfcn <= 164200:
 		band = 20
-	case arfcn >= 151600 && arfcn <= 160600:
-		band = 28
-	case arfcn >= 514000 && arfcn <= 524000:
-		band = 38
 	case arfcn >= 460000 && arfcn <= 480000:
 		band = 40
 	case arfcn >= 499200 && arfcn <= 537999:
-		band = 41
-	case arfcn >= 636667 && arfcn <= 646666:
-		band = 78 // overlaps n48/n78, China uses n78
+		band = 41 // must precede n38 (514000..524000) and n7 (524000..538000)
+	case arfcn >= 514000 && arfcn <= 524000:
+		band = 38
+	case arfcn >= 524000 && arfcn <= 538000:
+		band = 7
 	case arfcn >= 620000 && arfcn <= 653333:
-		band = 78
+		band = 78 // overlaps n48/n77, China/global Sub-6GHz prefers n78
 	case arfcn >= 620000 && arfcn <= 680000:
 		band = 77
 	case arfcn >= 693334 && arfcn <= 733333:
@@ -285,7 +288,9 @@ var (
 	reDataRat        = regexp.MustCompile(`getRilDataRadioTechnology=\d+\(([^)]+)\)`)
 	reVoiceRat       = regexp.MustCompile(`getRilVoiceRadioTechnology=\d+\(([^)]+)\)`)
 	reUsingCA        = regexp.MustCompile(`isUsingCarrierAggregation=(true|false)`)
-	reRoamingReg     = regexp.MustCompile(`mIsDataRoamingFromRegistration=(true|false)`)
+	reRoamingReg     = regexp.MustCompile(`mIs(?:Data|Voice)RoamingFromRegistration=(true|false)`)
+	reRoamingState   = regexp.MustCompile(`(?:registrationState=ROAMING|roamingType=(?:DOMESTIC|INTERNATIONAL|ROAMING))`)
+	reImsReg         = regexp.MustCompile(`mIsImsRegistered=(true|false)`)
 	reRplmn          = regexp.MustCompile(`rRplmn=(\d{5,6})`)
 	reMccMnc         = regexp.MustCompile(`mMcc\s*=\s*(\d{3})\s+mMnc\s*=\s*(\d{2,3})`)
 	reNrSigBlock     = regexp.MustCompile(`CellSignalStrengthNr:\{([^}]+)\}`)
@@ -306,15 +311,56 @@ var (
 	rePhysPCI        = regexp.MustCompile(`mPhysicalCellId=(\d+)`)
 	rePhysBand       = regexp.MustCompile(`mBand=(\d+)`)
 	reCellInfoLine   = regexp.MustCompile(`mCellInfo=\[(.*)\]`)
-	reCellInfoNr     = regexp.MustCompile(`CellInfoNr:\{[^}]*CellIdentityNr:\{[^}]*\}[^}]*CellSignalStrengthNr:\{[^}]*\}[^}]*\}`)
-	reCellInfoLte    = regexp.MustCompile(`CellInfoLte:\{[^}]*CellIdentityLte:\{[^}]*\}[^}]*CellSignalStrengthLte:[^}]+`)
 	reCellReg        = regexp.MustCompile(`mRegistered=(YES|NO)`)
 	reCellPciVal     = regexp.MustCompile(`mPci\s*=\s*(\d+)`)
 	reCellNrarfcn    = regexp.MustCompile(`mNrarfcn\s*=\s*(\d+)`)
 	reCellEarfcn     = regexp.MustCompile(`mEarfcn\s*=\s*(\d+)`)
 	reCellBwVal      = regexp.MustCompile(`mBandwidth\s*=\s*(\d+)`)
 	reOverrideNet    = regexp.MustCompile(`overrideNetwork=([A-Za-z0-9_]+)`)
+	reWordConnected  = regexp.MustCompile(`\bCONNECTED\b`)
+	reActiveDefNet   = regexp.MustCompile(`Active default network:\s*(\d+)`)
+	reNetAgentID     = regexp.MustCompile(`network\{(\d+)\}`)
+	reTransportsList = regexp.MustCompile(`Transports:\s*([A-Z0-9_|]+)`)
+	reCapsList       = regexp.MustCompile(`Capabilities:\s*([A-Z0-9_&]+)`)
+	reDnsList        = regexp.MustCompile(`DnsAddresses:\s*\[\s*([^\]]*)\]`)
 )
+
+// extractBalancedBlocks extracts all balanced "{...}" blocks prefixed by marker (handles nested braces).
+func extractBalancedBlocks(s, marker string) []string {
+	var out []string
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], marker)
+		if idx < 0 {
+			break
+		}
+		start := offset + idx
+		openBrace := strings.IndexByte(s[start:], '{')
+		if openBrace < 0 {
+			break
+		}
+		pos := start + openBrace
+		depth := 0
+		end := -1
+		for i := pos; i < len(s); i++ {
+			if s[i] == '{' {
+				depth++
+			} else if s[i] == '}' {
+				depth--
+				if depth == 0 {
+					end = i + 1
+					break
+				}
+			}
+		}
+		if end < 0 {
+			break
+		}
+		out = append(out, s[start:end])
+		offset = end
+	}
+	return out
+}
 
 // parseTelephonyRegistry parses Android `dumpsys telephony.registry` output into per-slot snapshots.
 func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
@@ -339,6 +385,7 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 		p := &phones[slot]
 		p.VoiceReg = -1
 		p.DataReg = -1
+		dataConnSeen := false
 
 		var svcLine, sigLine, physLine, cellLine string
 		for _, ln := range strings.Split(sec, "\n") {
@@ -348,9 +395,10 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 				svcLine = t
 			case strings.HasPrefix(t, "mSignalStrength=") && sigLine == "":
 				sigLine = t
-			case strings.HasPrefix(t, "mDataConnectionState="):
+			case strings.HasPrefix(t, "mDataConnectionState=") && !dataConnSeen:
 				if m := reDataConn.FindStringSubmatch(t); m != nil {
 					p.DataConnState, _ = strconv.Atoi(m[1])
+					dataConnSeen = true
 				}
 			case strings.HasPrefix(t, "mPhysicalChannelConfigs=") && physLine == "":
 				physLine = t
@@ -359,6 +407,12 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 			case strings.HasPrefix(t, "mTelephonyDisplayInfo=") && p.OverrideNetwork == "":
 				if m := reOverrideNet.FindStringSubmatch(t); m != nil && m[1] != "NONE" {
 					p.OverrideNetwork = m[1]
+				}
+			}
+			if p.ImsRegistered == nil {
+				if m := reImsReg.FindStringSubmatch(t); m != nil {
+					v := (m[1] == "true")
+					p.ImsRegistered = &v
 				}
 			}
 		}
@@ -394,8 +448,14 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 			if m := reUsingCA.FindStringSubmatch(svcLine); m != nil {
 				p.IsCA = (m[1] == "true")
 			}
-			if m := reRoamingReg.FindStringSubmatch(svcLine); m != nil {
-				p.Roaming = (m[1] == "true")
+			for _, m := range reRoamingReg.FindAllStringSubmatch(svcLine, -1) {
+				if m[1] == "true" {
+					p.Roaming = true
+					break
+				}
+			}
+			if !p.Roaming && reRoamingState.MatchString(svcLine) {
+				p.Roaming = true
 			}
 			if m := reRplmn.FindStringSubmatch(svcLine); m != nil {
 				p.PLMN = m[1]
@@ -411,28 +471,46 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 			if m := reNrSigBlock.FindStringSubmatch(sigLine); m != nil {
 				blk := m[1]
 				if x := reSsRsrp.FindStringSubmatch(blk); x != nil {
-					p.NrRSRP = validIntPtr(x[1])
+					if v := validIntPtr(x[1]); v != nil && *v >= -156 && *v <= -30 {
+						p.NrRSRP = v
+					}
 				}
-				if x := reSsRsrq.FindStringSubmatch(blk); x != nil {
-					p.NrRSRQ = validIntPtr(x[1])
-				}
-				if x := reSsSinr.FindStringSubmatch(blk); x != nil {
-					p.NrSINR = validIntPtr(x[1])
+				if p.NrRSRP != nil {
+					if x := reSsRsrq.FindStringSubmatch(blk); x != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -50 && *v <= 10 {
+							p.NrRSRQ = v
+						}
+					}
+					if x := reSsSinr.FindStringSubmatch(blk); x != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -30 && *v <= 50 {
+							p.NrSINR = v
+						}
+					}
 				}
 			}
 			if m := reLteSigBlock.FindStringSubmatch(sigLine); m != nil {
 				blk := m[1]
-				if x := reLteRssi.FindStringSubmatch(blk); x != nil {
-					p.LteRSSI = validIntPtr(x[1])
-				}
 				if x := reLteRsrp.FindStringSubmatch(blk); x != nil {
-					p.LteRSRP = validIntPtr(x[1])
+					if v := validIntPtr(x[1]); v != nil && *v >= -156 && *v <= -30 {
+						p.LteRSRP = v
+					}
 				}
-				if x := reLteRsrq.FindStringSubmatch(blk); x != nil {
-					p.LteRSRQ = validIntPtr(x[1])
-				}
-				if x := reLteRssnr.FindStringSubmatch(blk); x != nil {
-					p.LteSINR = validIntPtr(x[1])
+				if p.LteRSRP != nil {
+					if x := reLteRssi.FindStringSubmatch(blk); x != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -127 && *v <= -1 {
+							p.LteRSSI = v
+						}
+					}
+					if x := reLteRsrq.FindStringSubmatch(blk); x != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -45 && *v <= 0 {
+							p.LteRSRQ = v
+						}
+					}
+					if x := reLteRssnr.FindStringSubmatch(blk); x != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -30 && *v <= 50 {
+							p.LteSINR = v
+						}
+					}
 				}
 			}
 		}
@@ -530,12 +608,18 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 			}
 		}
 
-		// Fallback carrier from mServiceState if mPhysicalChannelConfigs had none
+		// Fallback carrier from mServiceState if mPhysicalChannelConfigs had none.
+		// Strictly obey p.Tech first so stale ssRsrp on pure LTE never fabricates a fake NR carrier.
 		if len(p.Carriers) == 0 && (p.ChannelNum > 0 || p.NrRSRP != nil || p.LteRSRP != nil) {
 			rat := ""
-			if strings.Contains(p.Tech, "NR") || p.NrRSRP != nil {
+			switch {
+			case strings.Contains(p.Tech, "NR"):
 				rat = "NR"
-			} else if strings.Contains(p.Tech, "LTE") || p.LteRSRP != nil {
+			case strings.Contains(p.Tech, "LTE"):
+				rat = "LTE"
+			case p.Tech == "" && p.NrRSRP != nil && p.LteRSRP == nil:
+				rat = "NR"
+			case p.Tech == "" && p.LteRSRP != nil:
 				rat = "LTE"
 			}
 			if rat != "" {
@@ -567,18 +651,18 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 			}
 		}
 
-		// Parse neighboring cells from mCellInfo
+		// Parse neighboring cells from mCellInfo using balanced brace extraction (safe with nested braces)
 		if cellLine != "" {
 			if m := reCellInfoLine.FindStringSubmatch(cellLine); m != nil {
 				body := m[1]
-				for _, blk := range reCellInfoNr.FindAllString(body, -1) {
+				for _, blk := range extractBalancedBlocks(body, "CellInfoNr:") {
 					reg := ""
 					if x := reCellReg.FindStringSubmatch(blk); x != nil {
 						reg = x[1]
 					}
 					if reg == "YES" {
 						if x := reCellPciVal.FindStringSubmatch(blk); x != nil && p.PCI == nil {
-							if v := validIntPtr(x[1]); v != nil {
+							if v := validIntPtr(x[1]); v != nil && *v <= 1007 {
 								p.PCI = v
 							}
 						}
@@ -586,12 +670,12 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 					}
 					n := map[string]any{"rat": "nr"}
 					if x := reCellPciVal.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v <= 1007 {
 							n["pci"] = *v
 						}
 					}
 					if x := reCellNrarfcn.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v > 0 {
 							n["arfcn"] = *v
 							if band, _ := nrArfcnToBandFreq(*v); band > 0 {
 								n["band"] = band
@@ -599,17 +683,17 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						}
 					}
 					if x := reSsRsrp.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -156 && *v <= -30 {
 							n["rsrp"] = *v
 						}
 					}
 					if x := reSsRsrq.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -50 && *v <= 10 {
 							n["rsrq"] = *v
 						}
 					}
 					if x := reSsSinr.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -30 && *v <= 50 {
 							n["sinr"] = *v
 						}
 					}
@@ -617,14 +701,14 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						p.Neighbors = append(p.Neighbors, n)
 					}
 				}
-				for _, blk := range reCellInfoLte.FindAllString(body, -1) {
+				for _, blk := range extractBalancedBlocks(body, "CellInfoLte:") {
 					reg := ""
 					if x := reCellReg.FindStringSubmatch(blk); x != nil {
 						reg = x[1]
 					}
 					if reg == "YES" {
 						if x := reCellPciVal.FindStringSubmatch(blk); x != nil && p.PCI == nil {
-							if v := validIntPtr(x[1]); v != nil {
+							if v := validIntPtr(x[1]); v != nil && *v <= 503 {
 								p.PCI = v
 							}
 						}
@@ -632,12 +716,12 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 					}
 					n := map[string]any{"rat": "lte"}
 					if x := reCellPciVal.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v <= 503 {
 							n["pci"] = *v
 						}
 					}
 					if x := reCellEarfcn.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v > 0 {
 							n["arfcn"] = *v
 							n["earfcn"] = *v
 							if band, _ := lteEarfcnToBandFreq(*v); band > 0 {
@@ -646,17 +730,17 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 						}
 					}
 					if x := reLteRsrp.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -156 && *v <= -30 {
 							n["rsrp"] = *v
 						}
 					}
 					if x := reLteRsrq.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -45 && *v <= 5 {
 							n["rsrq"] = *v
 						}
 					}
 					if x := reLteRssnr.FindStringSubmatch(blk); x != nil {
-						if v := validIntPtr(x[1]); v != nil {
+						if v := validIntPtr(x[1]); v != nil && *v >= -30 && *v <= 50 {
 							n["sinr"] = *v
 						}
 					}
@@ -732,13 +816,15 @@ func scanRmnetIfaces() []rmnetInfo {
 }
 
 // extractActiveConnectivitySection slices dumpsys connectivity to only the live
-// NetworkAgentInfos section, excluding LocalLogs / EventLog / historical dumps.
+// Current Networks / NetworkAgentInfos section, excluding LocalLogs / EventLog / historical dumps.
 func extractActiveConnectivitySection(out string) string {
 	if out == "" {
 		return ""
 	}
 	start := 0
 	if idx := strings.Index(out, "Active default network:"); idx >= 0 {
+		start = idx
+	} else if idx := strings.Index(out, "Current Networks:"); idx >= 0 {
 		start = idx
 	} else if idx := strings.Index(out, "NetworkAgentInfos:"); idx >= 0 {
 		start = idx
@@ -752,9 +838,44 @@ func extractActiveConnectivitySection(out string) string {
 	return sub
 }
 
-// parseConnectivityRoutes extracts both the active CELLULAR INTERNET interface (never IMS/FOTA/XCAP)
-// and the overall default outbound interface (e.g. wlan0 when on Wi-Fi, rmnet_dataN when on cellular).
-func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, ipv6, apn, defaultIface string) {
+func extractDelimitedSegment(s, startMark, endMark string) string {
+	i := strings.Index(s, startMark)
+	if i < 0 {
+		return ""
+	}
+	sub := s[i+len(startMark):]
+	if endMark != "" {
+		if j := strings.Index(sub, endMark); j >= 0 {
+			return sub[:j]
+		}
+	}
+	return sub
+}
+
+func parseDnsAddressesFromLP(lpSeg string) []string {
+	var dns []string
+	seen := map[string]bool{}
+	m := reDnsList.FindStringSubmatch(lpSeg)
+	if m == nil {
+		return nil
+	}
+	for _, tok := range strings.Split(m[1], ",") {
+		ipStr := strings.TrimPrefix(strings.TrimSpace(tok), "/")
+		if ipStr == "" || ipStr == "127.0.0.1" || ipStr == "::1" || seen[ipStr] {
+			continue
+		}
+		if net.ParseIP(ipStr) != nil {
+			seen[ipStr] = true
+			dns = append(dns, ipStr)
+		}
+	}
+	return dns
+}
+
+// parseConnectivityRoutesFull extracts the active CELLULAR INTERNET interface (never IMS/FOTA/XCAP),
+// the overall physical default outbound interface (wlan0 when on Wi-Fi, rmnet_dataN when on cellular),
+// and the active DNS servers directly from structured NetworkAgentInfo segments without substring traps.
+func parseConnectivityRoutesFull(out string, rmnets []rmnetInfo) (cellIface, ipv4, ipv6, apn, defaultIface string, activeDNS []string) {
 	byName := make(map[string]rmnetInfo, len(rmnets))
 	for _, r := range rmnets {
 		byName[r.Name] = r
@@ -766,37 +887,120 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 	type cellCand struct {
 		rm    rmnetInfo
 		apn   string
+		dns   []string
 		score int
 	}
 	var bestCell *cellCand
 	bestDefScore := -1
+	var bestDefDNS []string
 
 	live := extractActiveConnectivitySection(out)
+	activeNetID := ""
+	if m := reActiveDefNet.FindStringSubmatch(live); m != nil {
+		activeNetID = m[1]
+	}
+
 	if live != "" {
 		parts := strings.Split(live, "NetworkAgentInfo")
-		for _, blk := range parts[1:] {
-			if len(blk) > 6144 {
-				blk = blk[:6144]
+		for _, rawBlk := range parts[1:] {
+			// Isolate ONLY the NetworkAgentInfo summary itself; never swallow downstream NetworkRequest lines!
+			blk := rawBlk
+			for _, stop := range []string{"\n", "Nat464Xlat:", "Requests:", "NetworkRequest"} {
+				if idx := strings.Index(blk, stop); idx >= 0 {
+					blk = blk[:idx]
+				}
 			}
-			mIf := reIfAny.FindStringSubmatch(blk)
+			// Support legacy multiline NetworkAgentInfo formatting (older AOSP dumps) if lp{{ or InterfaceName: wasn't on line 1
+			if !strings.Contains(blk, "InterfaceName:") {
+				blk = rawBlk
+				for _, stop := range []string{"\n    Requests:", "\n      NetworkRequest", "\n    Nat464Xlat:", "NetworkRequest"} {
+					if idx := strings.Index(blk, stop); idx >= 0 {
+						blk = blk[:idx]
+					}
+				}
+				if len(blk) > 3072 {
+					blk = blk[:3072]
+				}
+			}
+
+			lpSeg := extractDelimitedSegment(blk, "lp{{", "}}")
+			if lpSeg == "" {
+				lpSeg = blk
+			}
+			mIf := reIfAny.FindStringSubmatch(lpSeg)
 			if mIf == nil {
 				continue
 			}
 			ifName := mIf[1]
-			hasInternet := strings.Contains(blk, "INTERNET")
-			isNotRestricted := strings.Contains(blk, "NOT_RESTRICTED")
-			isValidated := strings.Contains(blk, "VALIDATED")
-			isDisconnected := strings.Contains(blk, "DISCONNECTED") || strings.Contains(blk, "SUSPENDED")
-			isConnected := !isDisconnected && (strings.Contains(blk, "CONNECTED/CONNECTED") || strings.Contains(blk, "state: CONNECTED") || strings.Contains(blk, " CONNECTED "))
-			isCellular := strings.Contains(blk, "CELLULAR")
-			isWifi := strings.Contains(blk, "WIFI")
-			isVpn := strings.Contains(blk, "VPN")
+
+			netID := ""
+			if mID := reNetAgentID.FindStringSubmatch(blk); mID != nil {
+				netID = mID[1]
+			}
+
+			niSeg := extractDelimitedSegment(blk, "ni{", "}")
+			ncSeg := extractDelimitedSegment(blk, "nc{[", "]}")
+			if ncSeg == "" {
+				ncSeg = extractDelimitedSegment(blk, "nc{", "}")
+			}
+
+			// Parse exact token sets for Transports (| separated) and Capabilities (& separated)
+			// so NOT_SUSPENDED never matches SUSPENDED and NOT_VPN never matches VPN!
+			transports := map[string]bool{}
+			if mt := reTransportsList.FindStringSubmatch(ncSeg); mt != nil {
+				for _, tok := range strings.Split(mt[1], "|") {
+					if tok != "" {
+						transports[tok] = true
+					}
+				}
+			} else if mt := reTransportsList.FindStringSubmatch(blk); mt != nil {
+				for _, tok := range strings.Split(mt[1], "|") {
+					if tok != "" {
+						transports[tok] = true
+					}
+				}
+			}
+
+			caps := map[string]bool{}
+			if mc := reCapsList.FindStringSubmatch(ncSeg); mc != nil {
+				for _, tok := range strings.Split(mc[1], "&") {
+					if tok != "" {
+						caps[tok] = true
+					}
+				}
+			} else if mc := reCapsList.FindStringSubmatch(blk); mc != nil {
+				for _, tok := range strings.Split(mc[1], "&") {
+					if tok != "" {
+						caps[tok] = true
+					}
+				}
+			}
+
+			hasInternet := caps["INTERNET"]
+			isNotRestricted := caps["NOT_RESTRICTED"]
+			isValidated := caps["VALIDATED"]
+			isCellular := transports["CELLULAR"]
+			isWifi := transports["WIFI"]
+			isVpn := transports["VPN"] || strings.HasPrefix(ifName, "tun") || strings.HasPrefix(ifName, "wg")
+			isSuspended := (niSeg != "" && strings.Contains(niSeg, "SUSPENDED")) ||
+				(len(caps) > 0 && !caps["NOT_SUSPENDED"] && strings.Contains(ncSeg, "SUSPENDED"))
+			niSearch := niSeg
+			if niSearch == "" {
+				niSearch = blk
+			}
+			isDisconnected := strings.Contains(niSearch, "DISCONNECTED") || isSuspended
+			isConnected := !isDisconnected && (strings.Contains(niSearch, "CONNECTED/CONNECTED") || strings.Contains(niSearch, "state: CONNECTED") || reWordConnected.MatchString(niSearch))
+			isActiveDef := activeNetID != "" && netID == activeNetID
+			lpDNS := parseDnsAddressesFromLP(lpSeg)
 
 			// Track active physical default outbound interface (ignore VPN tun0 so real physical rate shows)
 			if hasInternet && isConnected && !isDisconnected && !isVpn {
 				dScore := 100
+				if isActiveDef {
+					dScore += 200
+				}
 				if isWifi {
-					dScore += 30 // Android prefers Wi-Fi over cellular when both are connected
+					dScore += 30
 				} else if isCellular {
 					dScore += 15
 				}
@@ -809,6 +1013,7 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 				if dScore > bestDefScore {
 					bestDefScore = dScore
 					defaultIface = ifName
+					bestDefDNS = lpDNS
 				}
 			}
 
@@ -821,8 +1026,8 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 			}
 			// Fallback: extract IPv4/IPv6 from dumpsys LinkAddresses if net.Interfaces() missed them
 			if rm.IPv4 == "" || rm.IPv6 == "" {
-				if idxLA := strings.Index(blk, "LinkAddresses:"); idxLA >= 0 {
-					laSeg := blk[idxLA:]
+				if idxLA := strings.Index(lpSeg, "LinkAddresses:"); idxLA >= 0 {
+					laSeg := lpSeg[idxLA:]
 					if endLA := strings.IndexByte(laSeg, ']'); endLA > 0 {
 						laSeg = laSeg[:endLA+1]
 					} else if len(laSeg) > 256 {
@@ -852,11 +1057,12 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 			if rm.IPv4 == "" && rm.IPv6 == "" && !(hasInternet && isConnected && !isDisconnected) {
 				continue
 			}
-			isImsOrAux := strings.Contains(blk, "Capabilities:") &&
-				(strings.Contains(blk, "IMS") || strings.Contains(blk, "EIMS") || strings.Contains(blk, "XCAP") || strings.Contains(blk, "FOTA")) &&
-				!hasInternet
+			isImsOrAux := !hasInternet && (caps["IMS"] || caps["EIMS"] || caps["XCAP"] || caps["FOTA"] || caps["MMS"])
 
 			score := 0
+			if isActiveDef {
+				score += 50
+			}
 			if isCellular {
 				score += 20
 			}
@@ -886,35 +1092,39 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 
 			blkApn := ""
 			if hasInternet && !isImsOrAux {
-				if ma := reApn.FindStringSubmatch(blk); ma != nil && ma[1] != "none" && !strings.EqualFold(ma[1], "ims") {
+				if ma := reApn.FindStringSubmatch(niSearch); ma != nil && ma[1] != "none" && !strings.EqualFold(ma[1], "ims") {
 					blkApn = ma[1]
 				}
 			}
 			if bestCell == nil || score > bestCell.score || (score == bestCell.score && (rm.RxBytes+rm.TxBytes) > (bestCell.rm.RxBytes+bestCell.rm.TxBytes)) {
-				bestCell = &cellCand{rm: rm, apn: blkApn, score: score}
+				bestCell = &cellCand{rm: rm, apn: blkApn, dns: lpDNS, score: score}
 			}
 		}
 		if bestCell != nil && bestCell.score >= 100 {
 			if defaultIface == "" {
 				defaultIface = bestCell.rm.Name
 			}
-			return bestCell.rm.Name, bestCell.rm.IPv4, bestCell.rm.IPv6, bestCell.apn, defaultIface
+			dns := bestCell.dns
+			if len(dns) == 0 {
+				dns = bestDefDNS
+			}
+			return bestCell.rm.Name, bestCell.rm.IPv4, bestCell.rm.IPv6, bestCell.apn, defaultIface, dns
 		}
 		// If defaultIface is already a confirmed CELLULAR INTERNET rmnet_data* interface, use it directly.
 		if strings.HasPrefix(defaultIface, "rmnet_data") {
 			rm := byName[defaultIface]
-			return defaultIface, rm.IPv4, rm.IPv6, "", defaultIface
+			return defaultIface, rm.IPv4, rm.IPv6, "", defaultIface, bestDefDNS
 		}
 		// dumpsys connectivity returned live NetworkAgentInfos and found NO active CELLULAR INTERNET agent
 		// (e.g. mobile data is off or only VoLTE IMS exists): do NOT mistakenly pick an idle IMS rmnet_data*.
 		if len(parts) > 1 {
-			return "", "", "", "", defaultIface
+			return "", "", "", "", defaultIface, bestDefDNS
 		}
 	}
 
 	// If Wi-Fi is active and no CELLULAR INTERNET agent exists, do NOT mistakenly pick an idle IMS rmnet_data* as active cellular!
 	if defaultIface != "" && !strings.HasPrefix(defaultIface, "rmnet_data") {
-		return "", "", "", "", defaultIface
+		return "", "", "", "", defaultIface, bestDefDNS
 	}
 
 	// Fallback when dumpsys connectivity failed or omitted blocks: pick UP rmnet_data* with global IPv4 & highest traffic.
@@ -933,19 +1143,24 @@ func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, i
 		return chosen, found
 	}
 	if r, ok := pickBest(func(r rmnetInfo) bool { return r.Up && r.IPv4 != "" && r.IPv6 != "" }); ok {
-		return r.Name, r.IPv4, r.IPv6, "", r.Name
+		return r.Name, r.IPv4, r.IPv6, "", r.Name, nil
 	}
 	if r, ok := pickBest(func(r rmnetInfo) bool { return r.Up && r.IPv4 != "" }); ok {
-		return r.Name, r.IPv4, r.IPv6, "", r.Name
+		return r.Name, r.IPv4, r.IPv6, "", r.Name, nil
 	}
 	if r, ok := pickBest(func(r rmnetInfo) bool { return r.Up && r.IPv6 != "" && (r.RxBytes+r.TxBytes) > 0 }); ok {
-		return r.Name, r.IPv4, r.IPv6, "", r.Name
+		return r.Name, r.IPv4, r.IPv6, "", r.Name, nil
 	}
-	return "", "", "", "", defaultIface
+	return "", "", "", "", defaultIface, bestDefDNS
+}
+
+func parseConnectivityRoutes(out string, rmnets []rmnetInfo) (cellIface, ipv4, ipv6, apn, defaultIface string) {
+	cellIface, ipv4, ipv6, apn, defaultIface, _ = parseConnectivityRoutesFull(out, rmnets)
+	return
 }
 
 func parseActiveCellularFromConnectivity(out string, rmnets []rmnetInfo) (iface, ipv4, ipv6, apn string) {
-	iface, ipv4, ipv6, apn, _ = parseConnectivityRoutes(out, rmnets)
+	iface, ipv4, ipv6, apn, _, _ = parseConnectivityRoutesFull(out, rmnets)
 	return
 }
 
@@ -954,16 +1169,131 @@ func detectActiveCellular(rmnets []rmnetInfo) (iface, ipv4, ipv6, apn string) {
 	if rc != 0 {
 		out = ""
 	}
-	iface, ipv4, ipv6, apn, _ = parseConnectivityRoutes(out, rmnets)
+	iface, ipv4, ipv6, apn, _, _ = parseConnectivityRoutesFull(out, rmnets)
 	return
 }
 
-func detectActiveCellularWithDefault(rmnets []rmnetInfo) (cellIface, ipv4, ipv6, apn, defaultIface string) {
+func detectActiveCellularWithDefault(rmnets []rmnetInfo) (cellIface, ipv4, ipv6, apn, defaultIface string, activeDNS []string) {
 	rc, out, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "connectivity")
 	if rc != 0 {
 		out = ""
 	}
-	return parseConnectivityRoutes(out, rmnets)
+	return parseConnectivityRoutesFull(out, rmnets)
+}
+
+type isubSlotInfo struct {
+	SubID       int
+	Slot        int
+	HomePLMN    string
+	DataRoaming *bool
+	CarrierName string
+	DisplayName string
+	CountryISO  string
+}
+
+type isubSnapshot struct {
+	ActiveDataSubID  int
+	DefaultDataSubID int
+	DefaultSmsSubID  int
+	SlotSubID        [2]int
+	Slots            [2]*isubSlotInfo
+	BySub            map[int]*isubSlotInfo
+}
+
+var (
+	reIsubLogicalSlot = regexp.MustCompile(`Logical SIM slot\s+(\d+):\s*subId=(\d+)`)
+	reIsubActiveData  = regexp.MustCompile(`(?i)\b(?:mActiveDataSubId|activeDataSubId)=(-?\d+)`)
+	reIsubDefaultData = regexp.MustCompile(`(?i)\b(?:mDefaultDataSubId|defaultDataSubId)=(-?\d+)`)
+	reIsubDefaultSms  = regexp.MustCompile(`(?i)\b(?:mDefaultSmsSubId|defaultSmsSubId)=(-?\d+)`)
+	reIsubInfoLine    = regexp.MustCompile(`(?m)\[SubscriptionInfo(?:Internal)?:[^\r\n]+`)
+	reIsubKVId        = regexp.MustCompile(`\bid=(\d+)`)
+	reIsubKVSlot      = regexp.MustCompile(`\bsimSlotIndex=(-?\d+)`)
+	reIsubKVMcc       = regexp.MustCompile(`\bmcc=(\d{3})\b`)
+	reIsubKVMnc       = regexp.MustCompile(`\bmnc=(\d{2,3})\b`)
+	reIsubKVRoam      = regexp.MustCompile(`\bdataRoaming=(\d+)`)
+	reIsubKVCarrier   = regexp.MustCompile(`\bcarrierName=([^\s\]]+)`)
+	reIsubKVDisplay   = regexp.MustCompile(`\bdisplayName=([^\s\]]+)`)
+	reIsubKVCountry   = regexp.MustCompile(`\bcountryIso=([a-zA-Z]{2})`)
+)
+
+// parseDumpsysIsub parses Android `dumpsys isub` output into authoritative per-slot
+// subscription IDs, active data subscription, home MCC+MNC, and dataRoaming flags.
+func parseDumpsysIsub(raw string) isubSnapshot {
+	snap := isubSnapshot{
+		BySub: map[int]*isubSlotInfo{},
+	}
+	if raw == "" {
+		return snap
+	}
+	for _, m := range reIsubLogicalSlot.FindAllStringSubmatch(raw, -1) {
+		slot, e1 := strconv.Atoi(m[1])
+		subID, e2 := strconv.Atoi(m[2])
+		if e1 == nil && e2 == nil && (slot == 0 || slot == 1) && subID > 0 {
+			snap.SlotSubID[slot] = subID
+		}
+	}
+	if m := reIsubActiveData.FindStringSubmatch(raw); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			snap.ActiveDataSubID = v
+		}
+	}
+	if m := reIsubDefaultData.FindStringSubmatch(raw); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			snap.DefaultDataSubID = v
+		}
+	}
+	if m := reIsubDefaultSms.FindStringSubmatch(raw); m != nil {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			snap.DefaultSmsSubID = v
+		}
+	}
+	for _, blk := range reIsubInfoLine.FindAllString(raw, -1) {
+		mID := reIsubKVId.FindStringSubmatch(blk)
+		mSlot := reIsubKVSlot.FindStringSubmatch(blk)
+		if mID == nil || mSlot == nil {
+			continue
+		}
+		subID, e1 := strconv.Atoi(mID[1])
+		slot, e2 := strconv.Atoi(mSlot[1])
+		if e1 != nil || e2 != nil || subID <= 0 {
+			continue
+		}
+		info := &isubSlotInfo{SubID: subID, Slot: slot}
+		if mcc := reIsubKVMcc.FindStringSubmatch(blk); mcc != nil {
+			if mnc := reIsubKVMnc.FindStringSubmatch(blk); mnc != nil {
+				info.HomePLMN = mcc[1] + mnc[1]
+			}
+		}
+		if mr := reIsubKVRoam.FindStringSubmatch(blk); mr != nil {
+			v := (mr[1] == "1")
+			info.DataRoaming = &v
+		}
+		if mc := reIsubKVCarrier.FindStringSubmatch(blk); mc != nil {
+			info.CarrierName = mc[1]
+		}
+		if md := reIsubKVDisplay.FindStringSubmatch(blk); md != nil {
+			info.DisplayName = md[1]
+		}
+		if mci := reIsubKVCountry.FindStringSubmatch(blk); mci != nil {
+			info.CountryISO = strings.ToLower(mci[1])
+		}
+		snap.BySub[subID] = info
+		if (slot == 0 || slot == 1) && (snap.Slots[slot] == nil || snap.SlotSubID[slot] == subID) {
+			snap.Slots[slot] = info
+			if snap.SlotSubID[slot] == 0 {
+				snap.SlotSubID[slot] = subID
+			}
+		}
+	}
+	return snap
+}
+
+func readDumpsysIsub() isubSnapshot {
+	rc, out, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "isub")
+	if rc != 0 {
+		return isubSnapshot{BySub: map[int]*isubSlotInfo{}}
+	}
+	return parseDumpsysIsub(out)
 }
 
 // pickBestAndroidDB selects the real populated SQLite database among Android CE (/data/data)
@@ -1057,6 +1387,39 @@ func readAirplaneModeOn() bool {
 	return getprop("persist.radio.airplane_mode_on") == "1"
 }
 
+// readMobileDataSetting resolves Android / HyperOS mobile_data setting.
+// HyperOS uses 0-based slot keys (mobile_data0 / mobile_data1) whereas AOSP uses mobile_data<subID>.
+func readMobileDataSetting(activeSlot, subID int) (enabled bool, found bool) {
+	// Detect HyperOS 0-based slot convention first: if mobile_data0 is explicitly "0" or "1",
+	// mobile_data<slot> is authoritative for slot 0 and slot 1.
+	if rc, out0, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data0"); rc == 0 {
+		v0 := strings.TrimSpace(out0)
+		if v0 == "0" || v0 == "1" {
+			if activeSlot == 0 {
+				return v0 == "1", true
+			}
+			if rc1, out1, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", fmt.Sprintf("mobile_data%d", activeSlot)); rc1 == 0 {
+				if v1 := strings.TrimSpace(out1); v1 == "0" || v1 == "1" {
+					return v1 == "1", true
+				}
+			}
+		}
+	}
+	if subID > 0 {
+		if rc, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", fmt.Sprintf("mobile_data%d", subID)); rc == 0 {
+			if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
+				return v == "1", true
+			}
+		}
+	}
+	if rc, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data"); rc == 0 {
+		if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
+			return v == "1", true
+		}
+	}
+	return true, false
+}
+
 var (
 	lastDataConnected bool
 	lastDataSlot      = -1
@@ -1071,17 +1434,32 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 	}
 	modemMu.Unlock()
 
+	fwModel := ""
+	if plat := strings.ToUpper(getprop("ro.board.platform")); plat != "" {
+		if plat == "SUN" || strings.Contains(plat, "8750") {
+			fwModel = "Snapdragon X80 (SM8750)"
+		} else {
+			fwModel = "Qualcomm " + plat
+		}
+	}
+	if fwModel == "" {
+		fwModel = nonEmpty(getprop("ro.baseband"), "Snapdragon Modem")
+	}
+	fwRev := getprop("gsm.version.baseband")
+	if idx := strings.IndexByte(fwRev, ','); idx > 0 {
+		fwRev = strings.TrimSpace(fwRev[:idx])
+	}
+	if fwRev == "" {
+		fwRev = getprop("ro.build.version.incremental")
+	}
+
 	snap := &androidModemSnap{
 		TS:           time.Now().Unix(),
 		ActiveSlot:   0,
 		RadioPowered: !readAirplaneModeOn(),
-		DataDNS:      detectAndroidDNS(),
-		FWModel:      getprop("ro.product.marketname"),
-		FWRevision:   getprop("ro.build.version.incremental"),
+		FWModel:      fwModel,
+		FWRevision:   fwRev,
 		IMEIs:        []any{nil, nil},
-	}
-	if snap.FWModel == "" {
-		snap.FWModel = "Xiaomi MIX Flip 2"
 	}
 
 	// SIM states from gsm.sim.state ("LOADED,LOADED" / "ABSENT,LOADED" etc.)
@@ -1097,12 +1475,38 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		snap.Phones[1].Slot = 1
 	}
 
-	// Merge SIM properties & telephony.db siminfo deterministically (newest _id per physical slot)
+	// 1. Authoritative slot <-> subId, HomePLMN, dataRoaming & activeDataSubId from `dumpsys isub`
+	isub := readDumpsysIsub()
+	for slot := 0; slot < 2; slot++ {
+		p := &snap.Phones[slot]
+		if isub.SlotSubID[slot] > 0 {
+			p.SubID = isub.SlotSubID[slot]
+		}
+		if info := isub.Slots[slot]; info != nil {
+			if info.SubID > 0 {
+				p.SubID = info.SubID
+			}
+			if info.HomePLMN != "" {
+				p.HomePLMN = info.HomePLMN
+			}
+			if info.DataRoaming != nil {
+				v := *info.DataRoaming
+				p.DataRoamingCfg = &v
+			}
+			if p.Operator == "" && info.CarrierName != "" {
+				p.Operator = info.CarrierName
+			}
+		}
+	}
+
+	// 2. Merge SIM identity details from telephony.db siminfo (only fill missing SubID, never overwrite isub)
 	bySlot, bySub := readSimInfoFromDB(baseDir)
 	for slot := 0; slot < 2; slot++ {
 		if info := bySlot[slot]; info != nil {
 			p := &snap.Phones[slot]
-			p.SubID = info.SubID
+			if p.SubID <= 0 {
+				p.SubID = info.SubID
+			}
 			if info.ICCID != "" {
 				p.ICCID = info.ICCID
 			}
@@ -1153,7 +1557,7 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		}
 	}
 
-	// Determine active data slot from mDataConnectionState==2 (CONNECTED) or settings
+	// Determine active data slot: prefer live DataConnState==2, then authoritative isub activeDataSubId/defaultDataSubId, then global settings
 	activeFound := false
 	for s := 0; s < 2; s++ {
 		if snap.Phones[s].DataConnState == 2 {
@@ -1163,11 +1567,34 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		}
 	}
 	if !activeFound {
+		for _, wantSub := range []int{isub.ActiveDataSubID, isub.DefaultDataSubID} {
+			if wantSub <= 0 {
+				continue
+			}
+			for s := 0; s < 2; s++ {
+				if snap.Phones[s].SubID == wantSub {
+					snap.ActiveSlot = s
+					activeFound = true
+					break
+				}
+			}
+			if activeFound {
+				break
+			}
+		}
+	}
+	if !activeFound {
 		for _, key := range []string{"multi_sim_data_call", "multi_sim_data_call_subscription"} {
 			if rc2, subOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", key); rc2 == 0 {
 				if subID, err := strconv.Atoi(strings.TrimSpace(subOut)); err == nil {
+					if info, ok := isub.BySub[subID]; ok && (info.Slot == 0 || info.Slot == 1) {
+						snap.ActiveSlot = info.Slot
+						activeFound = true
+						break
+					}
 					if info, ok := bySub[subID]; ok {
 						snap.ActiveSlot = info.Slot
+						activeFound = true
 						break
 					}
 				}
@@ -1175,29 +1602,20 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		}
 	}
 
-	// Mobile data enabled setting: prefer per-sub mobile_data<subID> (HyperOS dual-SIM stores the
-	// authoritative toggle per subscription while legacy global `mobile_data` can stay stale at 0).
+	// Mobile data enabled setting: HyperOS uses mobile_data0/mobile_data1 (0-based slot), AOSP uses mobile_data<subID>.
 	snap.DataEnabled = true
-	perSubSet := false
-	if subID := snap.Phones[snap.ActiveSlot].SubID; subID > 0 {
-		if rc2, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", fmt.Sprintf("mobile_data%d", subID)); rc2 == 0 {
-			if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
-				snap.DataEnabled = (v == "1")
-				perSubSet = true
-			}
-		}
-	}
-	if !perSubSet {
-		if rc2, mdOut, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data"); rc2 == 0 {
-			if v := strings.TrimSpace(mdOut); v == "0" || v == "1" {
-				snap.DataEnabled = (v == "1")
-			}
-		}
+	if en, ok := readMobileDataSetting(snap.ActiveSlot, snap.Phones[snap.ActiveSlot].SubID); ok {
+		snap.DataEnabled = en
 	}
 
 	rmnets := scanRmnetIfaces()
-	iface, ip4, ip6, apn, defIface := detectActiveCellularWithDefault(rmnets)
+	iface, ip4, ip6, apn, defIface, connDNS := detectActiveCellularWithDefault(rmnets)
 	snap.DefaultIface = defIface
+	if len(connDNS) > 0 {
+		snap.DataDNS = connDNS
+	} else {
+		snap.DataDNS = detectAndroidDNS()
+	}
 	if iface == "" && strings.HasPrefix(defIface, "rmnet_data") {
 		iface = defIface
 		for _, r := range rmnets {
@@ -1207,10 +1625,9 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 			}
 		}
 	}
-	// Ground-truth override: parseConnectivityRoutes already excludes VoLTE IMS/XCAP/FOTA agents.
+	// Ground-truth override: parseConnectivityRoutesFull already excludes VoLTE IMS/XCAP/FOTA agents.
 	// If Android ConnectivityService reports a live CELLULAR INTERNET rmnet_data* interface or
-	// Telephony reports DataConnState==2 (CONNECTED) while radio is powered, mobile data IS enabled
-	// even if global settings `mobile_data` is stale.
+	// Telephony reports DataConnState==2 (CONNECTED) while radio is powered, mobile data IS enabled.
 	if snap.RadioPowered && (iface != "" || strings.HasPrefix(defIface, "rmnet_data") || snap.Phones[snap.ActiveSlot].DataConnState == 2) {
 		snap.DataEnabled = true
 	}
@@ -1492,6 +1909,9 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 
 	regCode := 4
 	roaming := p.Roaming
+	if ql != nil && ql.Serving.Valid && ql.Serving.HasRoaming && ql.Serving.Roaming {
+		roaming = true
+	}
 	if p.DataReg == 0 || p.VoiceReg == 0 {
 		if roaming {
 			regCode = 5
@@ -1502,9 +1922,6 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		regCode = 2
 	}
 	if ql != nil && ql.Serving.Valid {
-		if ql.Serving.HasRoaming {
-			roaming = ql.Serving.Roaming
-		}
 		if ql.Serving.Registration == 1 {
 			if roaming {
 				regCode = 5
@@ -1516,8 +1933,88 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		}
 	}
 
+	// Merge carriers first so RAT classification strictly follows real measured carriers.
+	carriers := p.Carriers
+	nrCount := 0
+	lteCount := 0
+	var caSummary any
+	if ql != nil && len(ql.Carriers) > 0 {
+		carriers = ql.Carriers
+		nrCount = ql.NrCACount
+		if ql.CASummary != "" {
+			caSummary = ql.CASummary
+		}
+	} else {
+		for _, c := range carriers {
+			if c["rat"] == "NR" {
+				nrCount++
+			}
+		}
+	}
+	hasNRCarrier := false
+	hasLTECarrier := false
+	nrBwMHz := 0.0
+	lteBwMHz := 0.0
+	totalBwMHz := 0.0
+	for _, c := range carriers {
+		bw := 0.0
+		if f, ok := c["bw_mhz"].(float64); ok && f > 0 {
+			bw = f
+		} else if bwI, ok := c["bw_mhz"].(int); ok && bwI > 0 {
+			bw = float64(bwI)
+		}
+		if c["rat"] == "NR" {
+			hasNRCarrier = true
+			nrBwMHz += bw
+		} else if c["rat"] == "LTE" {
+			hasLTECarrier = true
+			lteCount++
+			lteBwMHz += bw
+		}
+		totalBwMHz += bw
+	}
+	if hasNRCarrier && nrCount == 0 {
+		for _, c := range carriers {
+			if c["rat"] == "NR" {
+				nrCount++
+			}
+		}
+	}
+
+	qmiHasNRSignal := ql != nil && (ql.Signal.NrRSRP != nil || (ql.CellLoc.HasNR && ql.CellLoc.NrRSRP < 0 && ql.CellLoc.NrRSRP > -160))
+	qmiServingHasNR := false
+	qmiServingHasLTE := false
+	qmiServingHas3G := false
+	qmiServingHas2G := false
+	if ql != nil && ql.Serving.Valid && ql.Serving.Registration == 1 {
+		for _, r := range ql.Serving.Radios {
+			switch r {
+			case nasRadio5GNR:
+				qmiServingHasNR = true
+			case nasRadioLTE:
+				qmiServingHasLTE = true
+			case nasRadioUMTS, nasRadioTDSCDMA:
+				qmiServingHas3G = true
+			case nasRadioGSM:
+				qmiServingHas2G = true
+			}
+		}
+	}
+
+	// Strict 3GPP RAT decision:
+	// - Pure LTE (e.g. SIM2 LTE B3) NEVER shows 5G even if stale Telephony fields or EN-DC ULI exist.
+	// - Genuine 5G NSA (LTE anchor + active NR SCG carrier / live NR RSRP) shows 5G NSA.
+	// - Genuine 5G SA shows 5G SA; 5G-A is strictly SA multi-carrier NR-CA or SA NR_ADVANCED.
 	tech := ""
 	switch {
+	case hasNRCarrier || qmiServingHasNR || qmiHasNRSignal:
+		tech = "5G"
+	case hasLTECarrier || qmiServingHasLTE:
+		tech = "4G"
+	case qmiServingHas3G:
+		tech = "3G"
+	case qmiServingHas2G:
+		tech = "2G"
 	case strings.Contains(p.Tech, "NR"):
 		tech = "5G"
 	case strings.Contains(p.Tech, "LTE"):
@@ -1527,58 +2024,42 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 	case strings.Contains(p.Tech, "GSM") || strings.Contains(p.Tech, "EDGE"):
 		tech = "2G"
 	}
-	if ql != nil && ql.Serving.Valid && ql.Serving.Registration == 1 {
-		for _, r := range ql.Serving.Radios {
-			switch r {
-			case nasRadio5GNR:
-				tech = "5G"
-			case nasRadioLTE:
-				if tech != "5G" {
-					tech = "4G"
-				}
-			case nasRadioUMTS, nasRadioTDSCDMA:
-				if tech == "" || tech == "2G" {
-					tech = "3G"
-				}
-			case nasRadioGSM:
-				if tech == "" {
-					tech = "2G"
-				}
-			}
-		}
-	}
 
-	// Merge signal: prefer live QMI NAS 0x004F + 0x0043, fill missing fields from dumpsys telephony.registry
+	// Merge signal: prefer live QMI NAS 0x004F + 0x0043, fill missing fields from dumpsys telephony.registry.
+	// Only attach fallback p.NrRSRP when NR is actually active (never let stale ssRsrp pollute pure LTE).
+	nrActive := hasNRCarrier || qmiServingHasNR || qmiHasNRSignal || (tech == "5G")
 	sig := map[string]any{}
 	nrSig := map[string]any{}
-	if ql != nil {
-		if ql.Signal.NrRSRP != nil {
-			nrSig["rsrp"] = *ql.Signal.NrRSRP
-		} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRP < 0 && ql.CellLoc.NrRSRP > -160 {
-			nrSig["rsrp"] = ql.CellLoc.NrRSRP
+	if nrActive {
+		if ql != nil {
+			if ql.Signal.NrRSRP != nil {
+				nrSig["rsrp"] = *ql.Signal.NrRSRP
+			} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRP < 0 && ql.CellLoc.NrRSRP > -160 {
+				nrSig["rsrp"] = ql.CellLoc.NrRSRP
+			}
+			if ql.Signal.NrRSRQ != nil {
+				nrSig["rsrq"] = *ql.Signal.NrRSRQ
+			} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRQ <= 10 && ql.CellLoc.NrRSRQ >= -50 {
+				nrSig["rsrq"] = ql.CellLoc.NrRSRQ
+			}
+			if ql.Signal.NrSINR != nil {
+				nrSig["sinr"] = *ql.Signal.NrSINR
+			} else if ql.CellLoc.HasNR && ql.CellLoc.NrSNR >= -30 && ql.CellLoc.NrSNR <= 50 {
+				nrSig["sinr"] = ql.CellLoc.NrSNR
+			}
 		}
-		if ql.Signal.NrRSRQ != nil {
-			nrSig["rsrq"] = *ql.Signal.NrRSRQ
-		} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRQ <= 10 && ql.CellLoc.NrRSRQ >= -50 {
-			nrSig["rsrq"] = ql.CellLoc.NrRSRQ
+		if nrSig["rsrp"] == nil && p.NrRSRP != nil {
+			nrSig["rsrp"] = *p.NrRSRP
 		}
-		if ql.Signal.NrSINR != nil {
-			nrSig["sinr"] = *ql.Signal.NrSINR
-		} else if ql.CellLoc.HasNR && ql.CellLoc.NrSNR >= -30 && ql.CellLoc.NrSNR <= 50 {
-			nrSig["sinr"] = ql.CellLoc.NrSNR
+		if nrSig["rsrq"] == nil && p.NrRSRQ != nil {
+			nrSig["rsrq"] = *p.NrRSRQ
 		}
-	}
-	if nrSig["rsrp"] == nil && p.NrRSRP != nil {
-		nrSig["rsrp"] = *p.NrRSRP
-	}
-	if nrSig["rsrq"] == nil && p.NrRSRQ != nil {
-		nrSig["rsrq"] = *p.NrRSRQ
-	}
-	if nrSig["sinr"] == nil && p.NrSINR != nil {
-		nrSig["sinr"] = *p.NrSINR
-	}
-	if len(nrSig) > 0 {
-		sig["nr"] = nrSig
+		if nrSig["sinr"] == nil && p.NrSINR != nil {
+			nrSig["sinr"] = *p.NrSINR
+		}
+		if len(nrSig) > 0 {
+			sig["nr"] = nrSig
+		}
 	}
 
 	lteSig := map[string]any{}
@@ -1612,48 +2093,26 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		sig["lte"] = lteSig
 	}
 
-	// Merge carriers: prefer live QMI NAS (0x0031 + 0x00D2 + 0x0148 + 0x00AC), fall back to dumpsys
-	carriers := p.Carriers
-	nrCount := 0
-	lteCount := 0
-	var caSummary any
-	if ql != nil && len(ql.Carriers) > 0 {
-		carriers = ql.Carriers
-		nrCount = ql.NrCACount
-		if ql.CASummary != "" {
-			caSummary = ql.CASummary
-		}
-	} else {
-		for _, c := range carriers {
-			if c["rat"] == "NR" {
-				nrCount++
+	if caSummary == nil {
+		if hasNRCarrier && !hasLTECarrier && nrCount >= 2 {
+			if nrBwMHz > 0 {
+				caSummary = fmt.Sprintf("%dCC NR-CA · %.0f MHz", nrCount, nrBwMHz)
+			} else {
+				caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
+			}
+		} else if hasNRCarrier && hasLTECarrier {
+			if totalBwMHz > 0 {
+				caSummary = fmt.Sprintf("EN-DC (%dNR+%dLTE) · %.0f MHz", nrCount, lteCount, totalBwMHz)
+			} else {
+				caSummary = fmt.Sprintf("EN-DC (%dNR+%dLTE)", nrCount, lteCount)
+			}
+		} else if lteCount >= 2 && !hasNRCarrier {
+			if lteBwMHz > 0 {
+				caSummary = fmt.Sprintf("%dCC LTE-CA · %.0f MHz", lteCount, lteBwMHz)
+			} else {
+				caSummary = fmt.Sprintf("%dCC LTE-CA", lteCount)
 			}
 		}
-		if nrCount >= 2 {
-			caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
-		}
-	}
-	hasNRCarrier := false
-	hasLTECarrier := false
-	totalBwMHz := 0.0
-	for _, c := range carriers {
-		if c["rat"] == "NR" {
-			hasNRCarrier = true
-		} else if c["rat"] == "LTE" {
-			hasLTECarrier = true
-			lteCount++
-		}
-		if bw, ok := c["bw_mhz"].(float64); ok && bw > 0 {
-			totalBwMHz += bw
-		} else if bwI, ok := c["bw_mhz"].(int); ok && bwI > 0 {
-			totalBwMHz += float64(bwI)
-		}
-	}
-	if hasNRCarrier {
-		tech = "5G"
-	}
-	if caSummary == nil && lteCount >= 2 && !hasNRCarrier {
-		caSummary = fmt.Sprintf("%dCC LTE-CA", lteCount)
 	}
 
 	// Merge cell_location & neighbors
@@ -1677,7 +2136,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		cellLoc["neighbors"] = neighbors
 	}
 
-	if tech == "5G" || hasNRCarrier || len(nrSig) > 0 || (ql != nil && ql.CellLoc.HasNR) {
+	if nrActive && (hasNRCarrier || (ql != nil && ql.CellLoc.HasNR) || len(nrSig) > 0) {
 		nrCl := map[string]any{}
 		if ql != nil && ql.CellLoc.HasNR {
 			if ql.CellLoc.NrARFCN > 0 {
@@ -1709,7 +2168,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		if nrCl["pci"] == nil && ql != nil && ql.Phy.HasPCI && (!ql.Phy.HasRadio || ql.Phy.Radio == nasRadio5GNR) {
 			nrCl["pci"] = int(ql.Phy.PCI)
 		}
-		if nrCl["pci"] == nil && p.PCI != nil {
+		if nrCl["pci"] == nil && p.PCI != nil && (strings.Contains(p.Tech, "NR") || !hasLTECarrier) {
 			nrCl["pci"] = *p.PCI
 		}
 		if nrCl["rsrp"] == nil && nrSig["rsrp"] != nil {
@@ -1766,19 +2225,21 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		if ql.SysInfo.HasDcnrRestrict {
 			serving["dcnr_restricted"] = fmt.Sprintf("Some(%d)", ql.SysInfo.DcnrRestrict)
 		}
-		if ql.CellLoc.HasNR && ql.CellLoc.NrTAC > 0 {
-			serving["nr_tac"] = int(ql.CellLoc.NrTAC)
-			serving["tac_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrTAC)
-		} else if ql.SysInfo.HasNrTAC && ql.SysInfo.NrTAC > 0 {
-			serving["nr_tac"] = int(ql.SysInfo.NrTAC)
-			serving["tac_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrTAC)
-		}
-		if ql.CellLoc.HasNR && ql.CellLoc.NrGCI > 0 {
-			serving["nr_cell_id"] = ql.CellLoc.NrGCI
-			serving["cid_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrGCI)
-		} else if ql.SysInfo.HasNrCellID && ql.SysInfo.NrCellID > 0 {
-			serving["nr_cell_id"] = int(ql.SysInfo.NrCellID)
-			serving["cid_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrCellID)
+		if nrActive {
+			if ql.CellLoc.HasNR && ql.CellLoc.NrTAC > 0 {
+				serving["nr_tac"] = int(ql.CellLoc.NrTAC)
+				serving["tac_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrTAC)
+			} else if ql.SysInfo.HasNrTAC && ql.SysInfo.NrTAC > 0 {
+				serving["nr_tac"] = int(ql.SysInfo.NrTAC)
+				serving["tac_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrTAC)
+			}
+			if ql.CellLoc.HasNR && ql.CellLoc.NrGCI > 0 {
+				serving["nr_cell_id"] = ql.CellLoc.NrGCI
+				serving["cid_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrGCI)
+			} else if ql.SysInfo.HasNrCellID && ql.SysInfo.NrCellID > 0 {
+				serving["nr_cell_id"] = int(ql.SysInfo.NrCellID)
+				serving["cid_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrCellID)
+			}
 		}
 		if ql.CellLoc.HasLTE && ql.CellLoc.LteTAC > 0 {
 			serving["lte_tac"] = int(ql.CellLoc.LteTAC)
@@ -1802,7 +2263,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 			serving["lte_cell_id"] = int(ql.SysInfo.LteCellID)
 		}
 	}
-	if tech == "5G" || hasNRCarrier {
+	if hasNRCarrier || (tech == "5G" && qmiHasNRSignal) {
 		if hasLTECarrier {
 			serving["nr5g_state"] = "NSA"
 		} else {
@@ -1837,9 +2298,15 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		phy["rat"] = p.Tech
 	}
 
+	// Per-slot RF power: combine global airplane mode with QMI UIM per-slot Powered state
+	// so turning off a single SIM's radio updates cfun=0 instead of staying stuck at 1.
 	cfun := 1
 	if !s.RadioPowered {
 		cfun = 0
+	} else if uimSt, ok := queryQmiUimCardStatusCached(3 * time.Second); ok {
+		if (uimSt[slot].Present || uimSt[slot].State == "POWER_DOWN") && !uimSt[slot].Powered {
+			cfun = 0
+		}
 	}
 
 	ident := map[string]any{
@@ -1850,7 +2317,9 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		"msisdn_source": "android",
 	}
 
-	is5ga := nrCount >= 2 || (hasNRCarrier && (p.OverrideNetwork == "NR_ADVANCED" || p.IsCA))
+	// Strict 3GPP rule: 5G-A ONLY applies to pure 5G SA (multi-carrier NR-CA or SA NR_ADVANCED).
+	// NEVER set is_5ga on 5G NSA (EN-DC) or pure LTE-CA.
+	is5ga := hasNRCarrier && !hasLTECarrier && (nrCount >= 2 || p.OverrideNetwork == "NR_ADVANCED")
 	if is5ga && caSummary == nil {
 		if nrCount >= 2 {
 			caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
@@ -1870,7 +2339,11 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 	}
 
 	var totalBwAny any
-	if totalBwMHz > 0 {
+	if hasNRCarrier && !hasLTECarrier && nrBwMHz > 0 {
+		totalBwAny = nrBwMHz
+	} else if hasLTECarrier && !hasNRCarrier && lteBwMHz > 0 {
+		totalBwAny = lteBwMHz
+	} else if totalBwMHz > 0 {
 		totalBwAny = totalBwMHz
 	}
 
@@ -1896,7 +2369,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 			"apn": emptyToNil(s.DataAPN),
 		},
 		"firmware": map[string]any{
-			"manufacturer": "Xiaomi",
+			"manufacturer": "Qualcomm / Xiaomi",
 			"model":        s.FWModel,
 			"revision":     s.FWRevision,
 			"sw_version":   s.FWRevision,
@@ -1961,22 +2434,32 @@ func (b *BridgeServer) handleSimSlots() map[string]any {
 func (b *BridgeServer) handleSimRadioGet() map[string]any {
 	s := readAndroidModemSnap(b.baseDir, false)
 	en := []bool{s.RadioPowered, s.RadioPowered}
-	dsds := false
+	sup := []bool{true, true}
 	if uimSt, err := queryQmiUimCardStatus(); err == nil {
-		dsds = true
 		for i := 0; i < 2; i++ {
 			if uimSt[i].Present || uimSt[i].State == "POWER_DOWN" {
 				en[i] = s.RadioPowered && uimSt[i].Powered
+				sup[i] = true
+			} else if uimSt[i].State == "ABSENT" && s.Phones[i].SimState == "absent" {
+				en[i] = false
+				sup[i] = false
 			} else {
 				en[i] = s.RadioPowered && s.Phones[i].SimState != "absent"
+			}
+		}
+	} else {
+		for i := 0; i < 2; i++ {
+			if s.Phones[i].SimState == "absent" {
+				en[i] = false
+				sup[i] = false
 			}
 		}
 	}
 	return map[string]any{
 		"ok":             1,
 		"enabled":        en,
-		"supported":      []bool{true, true},
-		"dsds_supported": dsds,
+		"supported":      sup,
+		"dsds_supported": false,
 		"dsds_enabled":   true,
 	}
 }
@@ -1985,14 +2468,20 @@ func (b *BridgeServer) handleSimPinGet(slot int) map[string]any {
 	if uimSt, err := queryQmiUimCardStatus(); err == nil {
 		st := uimSt[slot]
 		if !st.Present && st.State == "ABSENT" {
-			return map[string]any{"ok": 0, "error": "未检测到 SIM 卡"}
+			return map[string]any{
+				"ok":      1,
+				"slot":    slot,
+				"state":   "ABSENT",
+				"enabled": nil,
+				"retries": map[string]any{},
+			}
 		}
 		retries := map[string]any{}
 		if st.PinRetries >= 0 {
-			retries["pin"] = st.PinRetries
+			retries["pin"] = map[string]any{"remaining": st.PinRetries, "total": 3}
 		}
 		if st.PukRetries >= 0 {
-			retries["puk"] = st.PukRetries
+			retries["puk"] = map[string]any{"remaining": st.PukRetries, "total": 10}
 		}
 		var enabled any
 		if st.PinEnabled != nil {
@@ -2010,7 +2499,7 @@ func (b *BridgeServer) handleSimPinGet(slot int) map[string]any {
 	st := s.Phones[slot].SimState
 	switch st {
 	case "absent":
-		return map[string]any{"ok": 0, "error": "未检测到 SIM 卡"}
+		return map[string]any{"ok": 1, "slot": slot, "state": "ABSENT", "enabled": nil, "retries": map[string]any{}}
 	case "puk_locked":
 		return map[string]any{"ok": 1, "slot": slot, "state": "SIM PUK", "enabled": true, "retries": map[string]any{}}
 	case "locked":
@@ -2066,10 +2555,15 @@ func (b *BridgeServer) handleDataSet(on bool) map[string]any {
 	if rc != 0 {
 		return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "svc data failed")}
 	}
-	// Keep settings keys consistent with svc data on HyperOS dual-SIM devices.
-	_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", "mobile_data", val)
+	// Keep settings keys consistent with svc data across both HyperOS (mobile_data<slot>) and AOSP (mobile_data<subID>).
 	snap := readAndroidModemSnap(b.baseDir, false)
-	if subID := snap.Phones[snap.ActiveSlot].SubID; subID > 0 {
+	_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", "mobile_data", val)
+	if rc0, out0, _ := runAndroidCmd(2*time.Second, "/system/bin/settings", "get", "global", "mobile_data0"); rc0 == 0 {
+		if v0 := strings.TrimSpace(out0); v0 == "0" || v0 == "1" {
+			_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", fmt.Sprintf("mobile_data%d", snap.ActiveSlot), val)
+		}
+	}
+	if subID := snap.Phones[snap.ActiveSlot].SubID; subID > 0 && subID != snap.ActiveSlot {
 		_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/settings", "put", "global", fmt.Sprintf("mobile_data%d", subID), val)
 	}
 	invalidateModemCache()
@@ -2181,7 +2675,17 @@ func (b *BridgeServer) handleModemReset() map[string]any {
 
 func (b *BridgeServer) handleRoamingGet(slot int) map[string]any {
 	s := readAndroidModemSnap(b.baseDir, false)
-	subID := s.Phones[slot].SubID
+	p := s.Phones[slot]
+	subID := p.SubID
+	if p.DataRoamingCfg != nil {
+		return map[string]any{
+			"ok":      1,
+			"slot":    slot,
+			"sub_id":  subID,
+			"enabled": *p.DataRoamingCfg,
+			"known":   true,
+		}
+	}
 	keys := []string{}
 	if subID > 0 {
 		keys = append(keys, fmt.Sprintf("data_roaming%d", subID))
@@ -2221,6 +2725,18 @@ func (b *BridgeServer) handleRoamingSet(slot int, on bool) map[string]any {
 	if on {
 		val = "1"
 	}
+	anyOK := false
+	var lastErr string
+	// 1. Authoritative Android SubscriptionManager table (immediately notifies Telephony & HyperOS Settings)
+	if subID > 0 {
+		uri := fmt.Sprintf("content://telephony/siminfo/%d", subID)
+		if rc, out, errStr := runAndroidCmd(5*time.Second, "/system/bin/content", "update", "--uri", uri, "--bind", "data_roaming:i:"+val); rc == 0 {
+			anyOK = true
+		} else {
+			lastErr = lastLine(errStr+"\n"+out, "")
+		}
+	}
+	// 2. Sync global settings keys
 	keys := []string{}
 	if subID > 0 {
 		keys = append(keys, fmt.Sprintf("data_roaming%d", subID))
@@ -2228,12 +2744,10 @@ func (b *BridgeServer) handleRoamingSet(slot int, on bool) map[string]any {
 	if slot == s.ActiveSlot || len(keys) == 0 {
 		keys = append(keys, "data_roaming")
 	}
-	anyOK := false
-	var lastErr string
 	for _, k := range keys {
 		if rc, out, errStr := runAndroidCmd(5*time.Second, "/system/bin/settings", "put", "global", k, val); rc == 0 {
 			anyOK = true
-		} else {
+		} else if lastErr == "" {
 			lastErr = lastLine(errStr+"\n"+out, "settings put failed")
 		}
 	}
@@ -2351,7 +2865,7 @@ func formatModeFromPrefs(p qmiSelPrefs) (label, endc, work, desc, gran string) {
 		case p.ModePref == ratModeLTEOnly:
 			label = "4g"
 		case p.ModePref == ratModeNROnly:
-			label = "sa"
+			label = "nr_only"
 		case (p.ModePref & ratModeNR5G) != 0:
 			switch gran {
 			case "SA Only":
@@ -2367,7 +2881,7 @@ func formatModeFromPrefs(p qmiSelPrefs) (label, endc, work, desc, gran string) {
 	} else {
 		label = "auto"
 	}
-	if label == "4g" {
+	if label == "4g" || label == "nr_only" {
 		endc = "0"
 	} else if gran == "SA + NSA" || gran == "NSA Only" {
 		endc = "1"
@@ -2437,9 +2951,25 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 		firstCell = cells[0]
 	}
 
+	// Probe honest IMS state from Android Telephony snapshot (never hardcode "registered").
+	imsState := "managed"
+	s := readAndroidModemSnap(b.baseDir, false)
+	if s.Phones[slot].SimState == "absent" {
+		imsState = "absent"
+	} else if !s.RadioPowered {
+		imsState = "radio_off"
+	} else if s.Phones[slot].ImsRegistered != nil {
+		if *s.Phones[slot].ImsRegistered {
+			imsState = "registered"
+		} else {
+			imsState = "unregistered"
+		}
+	}
+
 	return map[string]any{
 		"ok":         true,
 		"ts":         time.Now().Unix(),
+		"card":       slot,
 		"auto_apply": autoApplyInt,
 		"mode": map[string]any{
 			"label": label,
@@ -2452,10 +2982,12 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 		"endc": endc,
 		"lte": map[string]any{
 			"locked": lteCSV,
+			"saved":  jsonStr(entry["lte"]),
 			"raw":    fmt.Sprintf("ext=%s;b64=%s", formatBandsCSV(extLTE), formatBandsCSV(lte64)),
 		},
 		"nr": map[string]any{
 			"locked": nrLocked,
+			"saved":  jsonStr(entry["nr"]),
 			"raw":    fmt.Sprintf("sa=%s;nsa=%s;comb=%s", formatBandsCSV(nrSA), formatBandsCSV(nrNSA), formatBandsCSV(nrComb)),
 		},
 		"ssp_tlvs": prefs.RawTLVs,
@@ -2470,7 +3002,7 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 			"nr":  capsCSV["nr"],
 		},
 		"ims_managed": true,
-		"ims_state":   "registered",
+		"ims_state":   imsState,
 		"volte":       nil,
 		"vonr":        nil,
 	}
@@ -2636,7 +3168,12 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 			targetMode := curMode | ratModeNR5G | ratModeLTE
 			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &targetMode, NRMode: &nrBoth})
 			if applyErr == nil {
-				_ = b.saveBandLockEntry(slot, map[string]any{"endc": "on"})
+				patch := map[string]any{"endc": "on"}
+				// Avoid conflicting replay where saved mode="4g" or "nr_only" fights EN-DC on reboot
+				if prev := b.loadBandLockEntry(slot); jsonStr(prev["mode"]) == "4g" || jsonStr(prev["mode"]) == "nr_only" {
+					patch["mode"] = ""
+				}
+				_ = b.saveBandLockEntry(slot, patch)
 			}
 		case "off", "0", "false":
 			// Preserve existing 2G/3G/4G mode bits; if already on 4G-only, do NOT switch into 5G SA!
@@ -2739,7 +3276,7 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 		case strings.HasPrefix(low, "nr:"):
 			parts := strings.Split(strings.TrimPrefix(low, "nr:"), ",")
 			if len(parts) < 1 || len(parts) > 4 {
-				return map[string]any{"ok": false, "error": "NR 锁小区格式须为 nr:ARFCN[,PCI[,SCS[,BAND]]]"}
+				return map[string]any{"ok": false, "error": "NR 锁小区格式无效，请检查频点与 PCI"}
 			}
 			arfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
 			if e1 != nil || arfcn == 0 {
@@ -2771,7 +3308,7 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 					return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}
 				}
 				if band == 0 {
-					return map[string]any{"ok": false, "error": "无法自动推断 NR 频段，请使用 nr:ARFCN,PCI,SCS,BAND"}
+					return map[string]any{"ok": false, "error": "无法从该 ARFCN 自动识别 NR 频段，请在页面中手动选择频段后重试"}
 				}
 				applyErr = setQmiNrCellLockPCI(nas, uint32(arfcn), uint16(pci), scs, band)
 			}
@@ -2833,11 +3370,11 @@ func (b *BridgeServer) apnStorePath() string {
 
 func defaultApnProfiles() []map[string]any {
 	return []map[string]any{
-		{"id": "automatic", "name": "SIM 默认", "apn": "", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false},
-		{"id": "cmnet", "name": "中国移动 (CMNET)", "apn": "cmnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false},
-		{"id": "unicom_3gnet", "name": "中国联通 (3GNET)", "apn": "3gnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false},
-		{"id": "ctnet", "name": "中国电信 (CTNET)", "apn": "ctnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false},
-		{"id": "cbnet", "name": "中国广电 (CBNET)", "apn": "cbnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false},
+		{"id": "automatic", "name": "SIM 默认", "apn": "", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false, "preset": true, "user_edited": false},
+		{"id": "cmnet", "name": "中国移动 (CMNET)", "apn": "cmnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false, "preset": true, "user_edited": false},
+		{"id": "unicom_3gnet", "name": "中国联通 (3GNET)", "apn": "3gnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false, "preset": true, "user_edited": false},
+		{"id": "ctnet", "name": "中国电信 (CTNET)", "apn": "ctnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false, "preset": true, "user_edited": false},
+		{"id": "cbnet", "name": "中国广电 (CBNET)", "apn": "cbnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": false, "preset": true, "user_edited": false},
 	}
 }
 
@@ -2862,7 +3399,7 @@ func androidAuthCodeToStr(code int) string {
 	case 2:
 		return "chap"
 	case 3:
-		return "both"
+		return "papchap"
 	default:
 		return "none"
 	}
@@ -2874,7 +3411,7 @@ func strToAndroidAuthCode(s string) int {
 		return 1
 	case "chap", "2":
 		return 2
-	case "both", "pap_chap", "3":
+	case "papchap", "both", "pap_chap", "3":
 		return 3
 	default:
 		return 0
@@ -2913,6 +3450,17 @@ func parseAndroidRowID(idStr string) (int, bool) {
 	return n, true
 }
 
+func simHomePLMN(p androidPhoneSnap) string {
+	rePlmn := regexp.MustCompile(`^\d{5,6}$`)
+	if s := strings.TrimSpace(p.HomePLMN); rePlmn.MatchString(s) {
+		return s
+	}
+	if s := strings.TrimSpace(p.PLMN); rePlmn.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
 func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 	s := readAndroidModemSnap(b.baseDir, false)
 	if !hasSlot {
@@ -2920,15 +3468,12 @@ func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 	}
 	p := s.Phones[slot]
 	subID := p.SubID
-	plmn := strings.TrimSpace(p.PLMN)
-	if !regexp.MustCompile(`^\d{5,6}$`).MatchString(plmn) {
-		plmn = ""
-	}
+	plmn := simHomePLMN(p)
 
 	prefID, prefApn := queryPreferredApnID(subID)
 	profiles := []map[string]any{}
 
-	queryCond := "apn IS NOT NULL AND apn != '' AND (type IS NULL OR type = '' OR type = '*' OR LOWER(type) LIKE '%default%')"
+	queryCond := "apn IS NOT NULL AND apn != '' AND COALESCE(carrier_enabled, 1) != 0 AND COALESCE(edited, 0) != 2 AND (type IS NULL OR type = '' OR type = '*' OR LOWER(type) LIKE '%default%')"
 	var rows []map[string]any
 	var err error
 	if plmn != "" {
@@ -2939,6 +3484,7 @@ func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 		rows, err = runContainerSQLiteJSON(b.baseDir, telephonyDBPath(),
 			fmt.Sprintf("SELECT _id, name, apn, protocol, roaming_protocol, authtype, user, password, type, numeric, user_edited FROM carriers WHERE current=1 AND %s ORDER BY user_edited DESC, _id ASC LIMIT 30;", queryCond))
 	}
+	curPdp := "IPV4V6"
 	if err == nil && len(rows) > 0 {
 		for _, r := range rows {
 			apnType := jsonStr(r["type"])
@@ -2947,19 +3493,24 @@ func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 			}
 			rowID := jsonInt(r["_id"], 0)
 			apnName := jsonStr(r["apn"])
+			pdp := strings.ToUpper(nonEmpty(jsonStr(r["protocol"]), "IPV4V6"))
+			roamPdp := strings.ToUpper(nonEmpty(jsonStr(r["roaming_protocol"]), pdp))
 			isCur := false
 			if prefID > 0 {
 				isCur = rowID == prefID
 			} else if s.DataAPN != "" && slot == s.ActiveSlot {
 				isCur = strings.EqualFold(apnName, s.DataAPN)
 			}
+			if isCur {
+				curPdp = pdp
+			}
 			profiles = append(profiles, map[string]any{
 				"id":           fmt.Sprintf("android_%d", rowID),
 				"row_id":       rowID,
 				"name":         nonEmpty(jsonStr(r["name"]), apnName),
 				"apn":          apnName,
-				"pdptype":      nonEmpty(jsonStr(r["protocol"]), "IPV4V6"),
-				"roaming":      nonEmpty(jsonStr(r["roaming_protocol"]), "IPV4V6"),
+				"pdptype":      pdp,
+				"roaming":      roamPdp,
 				"auth":         androidAuthCodeToStr(jsonInt(r["authtype"], 0)),
 				"username":     jsonStr(r["user"]),
 				"attach":       "0",
@@ -2983,9 +3534,13 @@ func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 		profiles[0]["current"] = true
 	}
 
-	curApn := s.DataAPN
-	if curApn == "" {
-		curApn = prefApn
+	curApn := prefApn
+	if slot == s.ActiveSlot && s.DataAPN != "" {
+		curApn = s.DataAPN
+	}
+	curID := ""
+	if prefID > 0 {
+		curID = fmt.Sprintf("android_%d", prefID)
 	}
 	return map[string]any{
 		"ok":         1,
@@ -2993,13 +3548,13 @@ func (b *BridgeServer) handleApnGet(slot int, hasSlot bool) map[string]any {
 		"sub_id":     subID,
 		"plmn":       emptyToNil(plmn),
 		"data_sim":   s.ActiveSlot,
-		"connected":  s.DataState == "connected",
+		"connected":  s.DataState == "connected" && slot == s.ActiveSlot,
 		"connecting": false,
 		"remembered": prefID > 0,
 		"current": map[string]any{
-			"id":      fmt.Sprintf("android_%d", prefID),
+			"id":      curID,
 			"apn":     curApn,
-			"pdptype": "IPV4V6",
+			"pdptype": curPdp,
 		},
 		"profiles": profiles,
 	}
@@ -3016,10 +3571,7 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 	}
 	p := s.Phones[slot]
 	subID := p.SubID
-	plmn := strings.TrimSpace(p.PLMN)
-	if !regexp.MustCompile(`^\d{5,6}$`).MatchString(plmn) {
-		plmn = ""
-	}
+	plmn := simHomePLMN(p)
 	prefURI := "content://telephony/carriers/preferapn"
 	if subID > 0 {
 		prefURI = fmt.Sprintf("content://telephony/carriers/preferapn/subId/%d", subID)
@@ -3051,7 +3603,41 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 		}
 		rowID, ok := parseAndroidRowID(idStr)
 		if !ok {
-			return map[string]any{"ok": 0, "error": "无效的 APN ID: " + idStr}
+			// Support selecting built-in fallback preset IDs by inserting into carriers first
+			var preset map[string]any
+			for _, dp := range defaultApnProfiles() {
+				if jsonStr(dp["id"]) == idStr && jsonStr(dp["apn"]) != "" {
+					preset = dp
+					break
+				}
+			}
+			if preset == nil || len(plmn) < 5 {
+				return map[string]any{"ok": 0, "error": "无效的 APN ID: " + idStr}
+			}
+			apnVal := jsonStr(preset["apn"])
+			nameVal := jsonStr(preset["name"])
+			args := []string{
+				"insert", "--uri", "content://telephony/carriers",
+				"--bind", "name:s:" + nameVal,
+				"--bind", "apn:s:" + apnVal,
+				"--bind", "numeric:s:" + plmn,
+				"--bind", "mcc:s:" + plmn[:3],
+				"--bind", "mnc:s:" + plmn[3:],
+				"--bind", "type:s:default,supl",
+				"--bind", "protocol:s:IPV4V6",
+				"--bind", "roaming_protocol:s:IPV4V6",
+				"--bind", "authtype:i:0",
+				"--bind", "current:i:1",
+				"--bind", "carrier_enabled:i:1",
+				"--bind", "user_edited:i:1",
+			}
+			rcIns, outIns, errIns := runAndroidCmd(8*time.Second, "/system/bin/content", args...)
+			reRow := regexp.MustCompile(`/carriers/(\d+)`)
+			m := reRow.FindStringSubmatch(outIns)
+			if rcIns != 0 || m == nil {
+				return map[string]any{"ok": 0, "error": lastLine(errIns+"\n"+outIns, "创建预设 APN 失败")}
+			}
+			rowID, _ = strconv.Atoi(m[1])
 		}
 		rc, out, errStr := runAndroidCmd(6*time.Second, "/system/bin/content", "insert", "--uri", prefURI, "--bind", fmt.Sprintf("apn_id:l:%d", rowID))
 		if rc != 0 {
@@ -3098,9 +3684,9 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 		if rc != 0 {
 			return map[string]any{"ok": 0, "error": lastLine(errStr+"\n"+out, "新增 APN 失败")}
 		}
-		// If caller wants to activate immediately (or default when adding from WebUI)
+		// Only activate immediately when caller explicitly passes apply=true (matches UI promise: save edits list only).
 		applyNow, hasApply := parseBoolArg(req["apply"])
-		if !hasApply || applyNow {
+		if hasApply && applyNow {
 			reRow := regexp.MustCompile(`/carriers/(\d+)`)
 			if m := reRow.FindStringSubmatch(out); m != nil {
 				_, _, _ = runAndroidCmd(6*time.Second, "/system/bin/content", "insert", "--uri", prefURI, "--bind", "apn_id:l:"+m[1])
@@ -3140,6 +3726,16 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 		rowID, ok := parseAndroidRowID(jsonStr(req["id"]))
 		if !ok {
 			return map[string]any{"ok": 0, "error": "无效的 APN ID"}
+		}
+		prefID, _ := queryPreferredApnID(subID)
+		if prefID > 0 && rowID == prefID {
+			return map[string]any{"ok": 0, "error": "当前正在使用的接入点不可删除"}
+		}
+		if rows, rerr := runContainerSQLiteJSON(b.baseDir, telephonyDBPath(),
+			fmt.Sprintf("SELECT user_edited FROM carriers WHERE _id=%d LIMIT 1;", rowID)); rerr == nil && len(rows) > 0 {
+			if jsonInt(rows[0]["user_edited"], 0) == 0 {
+				return map[string]any{"ok": 0, "error": "系统预置运营商 APN 不可删除，仅支持删除自定义条目"}
+			}
 		}
 		rc, out, errStr := runAndroidCmd(6*time.Second, "/system/bin/content", "delete", "--uri", fmt.Sprintf("content://telephony/carriers/%d", rowID))
 		if rc != 0 {
@@ -3251,7 +3847,13 @@ func runContainerSQLiteJSON(baseDir, dbPath, query string) ([]map[string]any, er
 	// Use -readonly with a 2s busy timeout so concurrent TelephonyProvider WAL writes never spuriously fail.
 	rc, out, errStr := runAndroidCmd(5*time.Second, ld, "--library-path", libPath, sq, "-readonly", "-cmd", ".timeout 2000", "-json", dbPath, query)
 	if rc != 0 {
-		return nil, fmt.Errorf("sqlite3 rc=%d: %s", rc, lastLine(errStr, "query failed"))
+		// Fallback for WAL/SHM readonly lock failures: retry with immutable URI read-only mode.
+		uri := "file:" + dbPath + "?immutable=1"
+		rc2, out2, errStr2 := runAndroidCmd(5*time.Second, ld, "--library-path", libPath, sq, "-json", uri, query)
+		if rc2 != 0 {
+			return nil, fmt.Errorf("sqlite3 rc=%d: %s", rc, lastLine(errStr+"\n"+errStr2, "query failed"))
+		}
+		out = out2
 	}
 	out = strings.TrimSpace(out)
 	if out == "" {

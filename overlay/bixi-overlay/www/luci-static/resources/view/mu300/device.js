@@ -151,7 +151,7 @@ return view.extend({
 	watchRole: function(role, msg, deadline) {
 		var self = this;
 		if (this._disposed) return Promise.resolve();
-		if (Date.now() >= deadline) { msg.update('暂时无法确认角色；请重新连接后刷新页面。', 'info'); return Promise.resolve(); }
+		if (Date.now() >= deadline) { msg.update('切换指令已下发；若当前未插 Type-C 线缆，将在下次接入设备时生效。', 'info'); return Promise.resolve(); }
 		return this.request(function() { return M.callUsbGet(); }, Math.min(1500, deadline - Date.now())).catch(function() { return null; }).then(function(s) {
 			if (self._disposed) return;
 			if (!s || !s.ok) { msg.update('暂时无法确认角色；请重新连接后刷新页面。', 'info'); return; }

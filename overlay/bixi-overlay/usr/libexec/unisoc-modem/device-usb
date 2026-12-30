@@ -1,7 +1,18 @@
 #!/bin/sh
-# bixi wrapper for device-usb: route role changes through the host bridge hook.
+# bixi wrapper for device-usb: route role changes through the host bridge hook
+# and align sysfs usb_role path selection with bixi-owrtd.
 set -u
 export MU300_USB_ROLE_COMMAND=${MU300_USB_ROLE_COMMAND:-/usr/libexec/bixi-usb-role}
+if [ -z "${MU300_USB_ROLE_FILE:-}" ]; then
+    for _p in \
+        /sys/class/usb_role/a600000.dwc3-role-switch/role \
+        /sys/class/usb_role/a600000.ssusb-role-switch/role; do
+        if [ -e "$_p" ]; then
+            MU300_USB_ROLE_FILE="$_p"
+            break
+        fi
+    done
+fi
 if [ -z "${MU300_USB_ROLE_FILE:-}" ]; then
     for _r in /sys/class/usb_role/*/role; do
         [ -e "$_r" ] || continue
@@ -10,4 +21,26 @@ if [ -z "${MU300_USB_ROLE_FILE:-}" ]; then
     done
 fi
 [ -z "${MU300_USB_ROLE_FILE:-}" ] || export MU300_USB_ROLE_FILE
+
+# On unattached Type-C ports Qualcomm DWC3 often reports "none", which causes
+# device-usb.upstream to keep role_pending=1 indefinitely after a successful write.
+# Auto-clear stale pending markers older than 12 seconds so UI never wedges.
+ROLE_STATE=${MU300_USB_ROLE_STATE:-/run/unisoc-usb-role-state}
+if [ "${1:-}" = "get" ] && [ -f "$ROLE_STATE" ]; then
+    _st=$(sed -n '3p' "$ROLE_STATE" 2>/dev/null)
+    if [ "$_st" = "pending" ]; then
+        _req=$(sed -n '1p' "$ROLE_STATE" 2>/dev/null)
+        _ts=${_req%%-*}
+        _now=$(date +%s 2>/dev/null || echo 0)
+        case "$_ts:$_now" in
+            *[!0-9:]*) ;;
+            *)
+                if [ $((_now - _ts)) -ge 12 ] || [ $((_now - _ts)) -lt 0 ]; then
+                    rm -f "$ROLE_STATE" 2>/dev/null || true
+                fi
+                ;;
+        esac
+    fi
+fi
+
 exec /usr/libexec/unisoc-modem/device-usb.upstream "$@"

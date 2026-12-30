@@ -52,22 +52,27 @@ function active_slot() {
     return slot;
 }
 
+function parse_flags(fl) {
+    if (!fl) return null;
+    if (whole(fl, /^0[xX][0-9a-fA-F]+$/)) return int(fl, 16);
+    if (whole(fl, /^[0-9]+$/)) return int(fl, 10);
+    return null;
+}
+
 function dev_is_up(dev) {
     if (!dev) return false;
-    let fl=trim(fs.readfile(NET_ROOT+'/'+dev+'/flags') || '');
-    if (fl) {
-        let v=int(fl);
-        if (v!=null) return (v & 1)!=0;
-    }
+    let v=parse_flags(trim(fs.readfile(NET_ROOT+'/'+dev+'/flags') || ''));
+    if (v!=null) return (v & 1)!=0;
     let oper=trim(fs.readfile(NET_ROOT+'/'+dev+'/operstate') || '');
     let carrier=trim(fs.readfile(NET_ROOT+'/'+dev+'/carrier') || '');
-    return oper=='up' || carrier=='1';
+    return oper=='up' || oper=='unknown' || carrier=='1';
 }
 
 function wan_status(iface) {
     let slot=active_slot(), wan=read_wan_obj();
     let wcfg=uci.cursor(), dev='';
-    for (let cand in [wan.iface, wcfg.get('unisoc_modem','main','sim'+slot+'_device'), wcfg.get('unisoc_modem','main','data_device'), 'rmnet_data'+slot]) {
+    let def_rmnet=(type(wan.default_iface)=='string' && match(wan.default_iface,/^rmnet_data/))?wan.default_iface:null;
+    for (let cand in [wan.iface, def_rmnet, wcfg.get('unisoc_modem','main','sim'+slot+'_device'), wcfg.get('unisoc_modem','main','data_device'), 'rmnet_data'+slot]) {
         if (type(cand)=='string' && cand && cand!='wan' && whole(cand,/^[a-zA-Z0-9_.:-]{1,15}$/) && fs.stat(NET_ROOT+'/'+cand)) { dev=cand; break; }
     }
     let link_up=dev_is_up(dev);
@@ -75,7 +80,8 @@ function wan_status(iface) {
     if (data_en===false || wan.data_state=='disabled') link_up=false;
     else if (wan.data_state=='connected' || wan.up===true) link_up=true;
     let up=!!link_up && data_en!==false;
-    return {up:up, pending:false, autostart:up, l3_device:dev, device:dev, logical_iface:iface};
+    let autostart=(data_en!==false && wan.data_state!='disabled');
+    return {up:up, pending:false, autostart:autostart, l3_device:dev, device:dev, logical_iface:iface};
 }
 
 function update_wan_enabled(on) {
@@ -88,11 +94,11 @@ function update_wan_enabled(on) {
 }
 
 function bridge_call(req_json, timeout_ms) {
-    let out_path=RUN+'/bridge-policy-res.json';
-    let cmd=quote(BRIDGE_CALL)+' '+quote(req_json)+' '+(timeout_ms || 25000)+' >'+quote(out_path)+' 2>&1';
-    let rc=system(cmd, (timeout_ms || 25000) + 10000);
-    let raw=fs.readfile(out_path) || '';
-    fs.unlink(out_path);
+    let cmd=quote(BRIDGE_CALL)+' '+quote(req_json)+' '+(timeout_ms || 25000)+' 2>&1';
+    let p=fs.popen(cmd, 'r');
+    if (!p) return { rc: 127, raw: '', res: null };
+    let raw=p.read('all') || '';
+    let rc=p.close();
     let res=null;
     try { res=json(raw); } catch(e) {}
     return { rc, raw, res };
@@ -153,7 +159,7 @@ try {
     let controller=policy.controller(io), result;
     if (ARGV[0]=='tick') result=lock('policy.lock',true,()=>{ controller.tick(ARGV[1]=='force'); return {ok:1}; });
     else {
-        let input=fs.open('/dev/stdin','r'), raw=input?.read(8193) || ''; input?.close();
+        let raw=fs.stdin.read(8193) || '';
         if (length(raw)>8192) die('invalid_config');
         result=controller.api(ARGV[0],json(raw));
     }

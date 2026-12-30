@@ -1,0 +1,589 @@
+#!/bin/sh
+# mu300dash -- the compatibility RPC object of luci-app-mu300 (adapted for OpenWrt-KSU on Android).
+#
+# Called by LuCI as:  ubus call mu300dash <method> '{...}'
+#   rpcd runs this script as:  mu300dash call <method>   with the params JSON on stdin,
+#   and `mu300dash list` must print the method declaration blob.
+# The reply is one JSON line on stdout.
+
+export PATH="$PATH:/opt/mu300/bin:/opt/mu300/busybox-bin:/usr/libexec/unisoc-modem:/usr/sbin:/sbin"
+
+DASH=${MU300_DASH_BIN:-/usr/libexec/unisoc-modem}
+# Dedicated credential path: bypass generic AT history and method logging.
+if [ "${1:-}" = call ]; then
+    case "${2:-}" in sim_pin_get|sim_pin_unlock|sim_pin_set|sim_pin_change) exec /usr/bin/ucode "$DASH/sim-pin" "$2" ;; esac
+fi
+# The 1 s counter lane needs neither SMS configuration nor forensic logging.
+if [ "${1:-}" = call ] && [ "${2:-}" = rates ]; then
+    exec "$DASH/dashboard-rates"
+fi
+# One pool everywhere: a platform SMS adapter may honor this environment value.
+INPUT=$(cat 2>/dev/null)
+case "${1:-}:${2:-}" in
+call:status|call:cells|call:signal|call:at|call:at_history|call:lock_get|call:lock_set|call:lock_status|call:act|call:sms_*|call:traffic_*|call:apn_get|call:apn_set)
+    requested_slot=$(printf '%s' "$INPUT" | jsonfilter -e '@.slot' 2>/dev/null)
+    if [ -n "$requested_slot" ]; then
+        . "$DASH/sim-scope.sh"
+        sim_scope "$requested_slot" || { printf '{"ok":0,"error":"SIM 卡槽不可用"}\n'; exit 1; }
+    fi
+    ;;
+esac
+. "${MU300_SMS_POOL_LIB:-/opt/mu300/lib/sms-pool.sh}" || exit 1
+export MU300_SMS_POOL=$(mu300_sms_pool adapter)
+if [ "${MU300_SIM_SLOT:-0}" = 1 ] && [ "${1:-}" != sms-job ]; then
+    export MU300_SMS_POOL=$MU300_SMS_POOL/sim1
+    export MU300_SMS_OP_LOCK=/tmp/mu300-sms-op-sim1.lock
+    export MU300_SMS_DIRECT_FLAG=/run/mu300-sms-direct-sim1
+fi
+SMS=${MU300_SMS_BIN:-$(uci -q get unisoc_modem.main.sms_command 2>/dev/null)}
+[ -n "$SMS" ] || SMS=$(command -v mu300-sms 2>/dev/null || true)
+AT=${MU300_AT:-/usr/libexec/unisoc-modem/at}
+DIR=${MU300_DASH_DIR:-/tmp/unisoc-modem}
+SMS_JOB=$DIR/sms-job
+SMS_JOB_T=110
+HIST=$DIR/at-history
+MU300_AT_LOCK_WAIT=12
+export MU300_AT_LOCK_WAIT
+
+inp() {  # inp JSONPATH [default] -> param value
+    _v=$(printf '%s' "$INPUT" | jsonfilter -e "$1" 2>/dev/null)
+    case $_v in ''|null) _v=${2-} ;; esac
+    printf '%s' "$_v"
+}
+json_str() { # arbitrary multi-line UTF-8 string -> valid quoted JSON string (handles all control chars)
+    printf '%s' "$1" | /usr/bin/ucode -e 'import * as fs from "fs"; print(sprintf("%J", replace(fs.stdin.read("all") || "", /\r/g, "")));' 2>/dev/null || printf '""'
+}
+now() { date +%s; }
+
+m_status() {
+    local method=status
+    [ "${1:-}" != cells ] || method=cells
+    ubus -S -t 20 call mu300status "$method" "{\"slot\":\"${MU300_SIM_SLOT:-0}\"}" || {
+        printf '{"error":"Unable to read dashboard status"}\n'
+        return 1
+    }
+}
+m_signal() {
+    ubus -S -t 25 call mu300.modem signal "{\"slot\":\"${MU300_SIM_SLOT:-0}\"}" || {
+        printf '{"error":"live signal read failed"}\n'
+        return 1
+    }
+}
+
+m_act() {
+    local op arg enabled
+    op=$(inp '@.op')
+    arg=$(inp '@.arg')
+    if [ "$op" = modem-reset ] &&
+       ! "${MU300_RADIO_ALLOWED:-/opt/mu300/bin/mu300-radio-allowed}" "${MU300_SIM_SLOT:-0}"; then
+        printf '{"ok":0,"error":"当前 SIM 卡射频已被手动关闭"}\n'; return
+    fi
+    case "$op" in
+        radio|data|modem-reset)
+            if [ -d /run/unisoc-modem-lock-apply ] || [ -d /run/unisoc-data-sim-switch ]; then
+                printf '{"ok":0,"error":"另一项网络设置仍在执行，请稍后重试"}\n'; return
+            fi ;;
+    esac
+    case "$op" in
+        radio)
+            case "$arg" in on) enabled=1;; off) enabled=0;; *) printf '{"ok":0,"error":"无效的射频控制参数"}\n'; return;; esac
+            "$DASH/data-sim" start "radio-${MU300_SIM_SLOT:-0}-$enabled"
+            ;;
+        modem-reset|reboot|poweroff)
+            setsid "$DASH/action" "$op" "$arg" >/dev/null 2>&1 &
+            printf '{"ok":1,"started":1,"op":"%s"}\n' "$op$arg"
+            ;;
+        data|wifi|os)
+            "$DASH/action" "$op" "$arg" 2>/dev/null || true
+            ;;
+        *)
+            printf '{"ok":0,"error":"未知操作"}\n'
+            ;;
+    esac
+}
+
+m_at() {
+    if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+        printf '{"ok":0,"error":"当前为高通 Android 宿主机（原生 QMI-QRTR 协议直控），不提供展锐裸 AT 串口终端"}\n'
+        return
+    fi
+    local cmd reply
+    if [ -d /run/unisoc-modem-lock-apply ] || [ -d /run/unisoc-data-sim-switch ]; then
+        printf '{"ok":0,"error":"另一项网络设置仍在执行，请稍后重试"}\n'; return
+    fi
+    cmd=$(inp '@.cmd')
+    case "$(printf '%s' "$cmd" | tr 'a-z' 'A-Z')" in
+        *+SPACTCARD=*|*+SMMSWAP=*|*+SPSWDATA*)
+            printf '{"ok":0,"error":"请使用 SIM 管理切换卡槽，终端禁止改写卡槽寻址"}\n'; return ;;
+    esac
+    case "$cmd" in
+        AT+SPENGMD=0,1,0)
+            printf '{"ok":0,"error":"denied: this command wedges the AT port until a reboot"}\n'
+            return
+            ;;
+        AT*|at*) ;;
+        *)
+            printf '{"ok":0,"error":"must be an AT command"}\n'
+            return
+            ;;
+    esac
+    case "$cmd" in *';'*)
+        printf '{"ok":0,"error":"no \";\" command chaining"}\n'
+        return
+        ;;
+    esac
+    reply=$("$AT" -t 8 "$cmd" 2>&1)
+    case "$reply" in *"busy"*)
+        printf '{"ok":0,"busy":1,"error":"调制解调器通道正忙，请重试"}\n'
+        return
+        ;;
+    esac
+    mkdir -p "$DIR" 2>/dev/null
+    printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" "$cmd" >> "$HIST"
+    tail -n 40 "$HIST" > "$HIST.t" 2>/dev/null && mv "$HIST.t" "$HIST"
+    printf '{"ok":1,"cmd":%s,"reply":%s}\n' "$(json_str "$cmd")" "$(json_str "$reply")"
+}
+
+m_at_history() {
+    local hist=""
+    [ -r "$HIST" ] && hist=$(cat "$HIST" 2>/dev/null)
+    printf '{"history":%s}\n' "$(json_str "$hist")"
+}
+
+m_lock_set() {
+    local kind val
+    kind=$(inp '@.kind')
+    val=$(inp '@.val')
+    case "$kind" in
+        mode|endc|lte|nr|nr_sa|nr_nsa|cell|auto_apply|reset|volte|vonr) ;;
+        *) printf '{"ok":0,"error":"unknown lock kind"}\n'; return ;;
+    esac
+    "$DASH/lock" start "$kind" "$val"
+}
+
+m_sms_list() {
+    local page out sms_store sms_used sms_total sms_seen
+    page=$(inp '@.page'); case "$page" in ''|*[!0-9]*) page=1 ;; esac
+    out=$("$SMS" list "$page" 2>/dev/null) || out=''
+    [ -n "$out" ] || { printf '{"error":"短信服务暂不可用（请检查宿主机桥接服务）"}\n'; return; }
+    if [ -r "$MU300_SMS_POOL/storage" ]; then
+        read -r sms_store sms_used sms_total sms_seen < "$MU300_SMS_POOL/storage"
+    fi
+    case ${sms_used:-} in ''|*[!0-9]*) sms_used= ;; esac
+    case ${sms_total:-} in ''|*[!0-9]*) sms_total= ;; esac
+    case ${sms_seen:-} in ''|*[!0-9]*) sms_seen= ;; esac
+    printf '%s\n' "$out" | awk -v sms_used="$sms_used" -v sms_total="$sms_total" -v sms_seen="$sms_seen" '
+        BEGIN {
+            for (b = 1; b < 32; b++) control[sprintf("%c", b)] = sprintf("\\u%04x", b)
+        }
+        function q(s, out, i, c) {
+            out = "\""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\\") out = out "\\\\"
+                else if (c == "\"") out = out "\\\""
+                else if (c in control) out = out control[c]
+                else out = out c
+            }
+            return out "\""
+        }
+        NR == 1 {
+            total = $0; sub(/^pool: /, "", total); sub(/ message.*/, "", total)
+            unread = $0; sub(/^pool: [0-9]+ message\(s\), /, "", unread); sub(/ unread.*/, "", unread)
+            pg = $0; sub(/.*page /, "", pg); sub(/\/.*/, "", pg)
+            pgs = $0; sub(/.*page [0-9]+\//, "", pgs); sub(/ \(.*/, "", pgs)
+            printf "{\"total\":%s,\"unread\":%s,\"page\":%s,\"pages\":%s,\"sim_used\":%s,\"sim_total\":%s,\"sim_seen\":%s,\"msgs\":[",
+                (total ~ /^[0-9]+$/ ? total : 0), (unread ~ /^[0-9]+$/ ? unread : 0),
+                (pg ~ /^[0-9]+$/ ? pg : 1), (pgs ~ /^[0-9]+$/ ? pgs : 1),
+                (sms_used ~ /^[0-9]+$/ ? sms_used : -1),
+                (sms_total ~ /^[0-9]+$/ ? sms_total : 0),
+                (sms_seen ~ /^[0-9]+$/ ? sms_seen : 0)
+            next
+        }
+        {
+            id = substr($0, 1, 7); st = substr($0, 9, 7); dir = substr($0, 17, 3)
+            peer = substr($0, 21, 18); width = 21
+            stamp = substr($0, 40, 25)
+            if (stamp ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ T][0-9][0-9]:[0-9][0-9]:[0-9][0-9][-+][0-9][0-9]:[0-9][0-9]$/)
+                width = 25
+            tm = substr($0, 40, width); prev = substr($0, 41 + width)
+            gsub(/^[ \t]+|[ \t]+$/, "", id); gsub(/^[ \t]+|[ \t]+$/, "", st)
+            gsub(/^[ \t]+|[ \t]+$/, "", dir); gsub(/^[ \t]+|[ \t]+$/, "", peer)
+            gsub(/^[ \t]+|[ \t]+$/, "", tm); gsub(/^[ \t]+|[ \t]+$/, "", prev)
+            if (id ~ /^[0-9]+$/)
+                printf "%s{\"id\":%s,\"status\":%s,\"dir\":%s,\"peer\":%s,\"time\":%s,\"preview\":%s}",
+                    (n++ ? "," : ""), q(id), q(st), q(dir), q(peer), q(tm), q(prev)
+        }
+        END { print "]}" }'
+}
+
+m_sms_show() {
+    local id; id=$(inp '@.id')
+    case "$id" in ''|*[!0-9]*) printf '{"ok":0,"error":"bad id"}\n'; return ;; esac
+    local text
+    text=$("$SMS" show "$id" 2>/dev/null)
+    if [ $? = 0 ] && [ -n "$text" ]; then
+        printf '{"ok":1,"text":%s}\n' "$(json_str "$text")"
+    else
+        printf '{"ok":0,"error":%s}\n' "$(json_str "${text:-读取失败}")"
+    fi
+}
+
+sms_job_running() {
+    [ -f "$SMS_JOB/start" ] && [ ! -f "$SMS_JOB/end" ] || return 1
+    local pid start
+    pid=$(cat "$SMS_JOB/pid" 2>/dev/null)
+    if [ -n "$pid" ]; then
+        kill -0 "$pid" 2>/dev/null
+    else
+        start=$(cat "$SMS_JOB/start" 2>/dev/null)
+        case $start in ''|*[!0-9]*) return 1 ;; esac
+        [ $(( $(now) - start )) -lt 10 ]
+    fi
+}
+sms_verdict() {
+    local out=$1 rc=$2
+    if [ "$rc" = 0 ]; then
+        printf '{"ok":1,"reply":%s}\n' "$(json_str "$out")"
+    elif printf '%s\n' "$out" | grep -qE '((mu300|unisoc)-at: busy|SMS operation is busy)'; then
+        printf '{"ok":0,"busy":1,"error":"调制解调器正忙，短信未发出，请稍后重试"}\n'
+    else
+        printf '{"ok":0,"error":%s}\n' "$(json_str "${out:-发送失败}")"
+    fi
+}
+run_sms_job() {
+    local num text out rc=0
+    num=$(cat "$SMS_JOB/num") || return 1
+    text=$(cat "$SMS_JOB/text") || return 1
+    echo $$ > "$SMS_JOB/pid"
+    out=$(timeout "$SMS_JOB_T" "$SMS" send "$num" "$text" 2>&1) || rc=$?
+    sms_verdict "$out" "$rc" > "$SMS_JOB/result.part" &&
+        mv "$SMS_JOB/result.part" "$SMS_JOB/result"
+    now > "$SMS_JOB/end"
+    rm -f "$SMS_JOB/text" "$SMS_JOB/num"
+}
+m_sms_job() {
+    local result
+    [ -f "$SMS_JOB/start" ] || { printf '{"none":1}\n'; return; }
+    if sms_job_running; then
+        printf '{"running":1,"limit":%s}\n' "$SMS_JOB_T"; return
+    fi
+    result=$(cat "$SMS_JOB/result" 2>/dev/null)
+    [ -n "$result" ] || result='{"ok":0,"error":"发送失败"}'
+    printf '{"done":1,"running":0,%s\n' "${result#\{}"
+}
+m_sms_send() {
+    local num text
+    num=$(inp '@.num')
+    text=$(inp '@.text')
+    case "$num" in ''|*[!+0-9]*)
+        printf '{"ok":0,"error":"号码只能是数字（可带 +）"}\n'; return ;;
+    esac
+    printf '%s\n' "$num" | grep -Eq '^\+?[0-9]{1,20}$' || {
+        printf '{"ok":0,"error":"号码只能是数字（可带 +）"}\n'; return;
+    }
+    [ -n "$text" ] || { printf '{"ok":0,"error":"内容为空"}\n'; return; }
+    [ ${#text} -le 2048 ] || { printf '{"ok":0,"error":"内容过长（最多 670 字）"}\n'; return; }
+    local claim=$DIR/sms-submit.lock owner
+    umask 077
+    mkdir -p "$DIR" || return 1
+    if ! mkdir "$claim" 2>/dev/null; then
+        owner=$(cat "$claim/pid" 2>/dev/null)
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -f "$claim/pid"; rmdir "$claim" 2>/dev/null || true
+        fi
+        mkdir "$claim" 2>/dev/null || {
+            printf '{"ok":0,"busy":1,"job":1,"error":"上一条短信仍在发送中，请稍候"}\n'; return;
+        }
+    fi
+    echo $$ > "$claim/pid"
+    if sms_job_running; then
+        rm -f "$claim/pid"; rmdir "$claim"
+        printf '{"ok":0,"busy":1,"job":1,"error":"上一条短信仍在发送中，请稍候"}\n'; return
+    fi
+    mkdir -p "$SMS_JOB"
+    rm -f "$SMS_JOB/pid" "$SMS_JOB/end" "$SMS_JOB/result" "$SMS_JOB/result.part"
+    if printf '%s\n' "$num" > "$SMS_JOB/num" && printf '%s' "$text" > "$SMS_JOB/text" && now > "$SMS_JOB/start"; then
+        setsid "$0" sms-job </dev/null >/dev/null 2>&1 &
+        echo $! > "$SMS_JOB/pid"
+        printf '{"ok":1,"started":1,"job":1,"limit":%s}\n' "$SMS_JOB_T"
+    else
+        rm -f "$SMS_JOB/start" "$SMS_JOB/num" "$SMS_JOB/text"
+        printf '{"ok":0,"error":"发送任务启动失败"}\n'
+    fi
+    rm -f "$claim/pid"; rmdir "$claim"
+}
+
+m_sms_delete() {
+    local id sim
+    id=$(inp '@.id')
+    sim=$(inp '@.sim')
+    case "$id" in all) ;; ''|*[!0-9]*) printf '{"ok":0,"error":"bad id"}\n'; return ;; esac
+    local out
+    if [ "$sim" = 1 ]; then
+        out=$("$SMS" delete "$id" --sim 2>&1)
+    else
+        out=$("$SMS" delete "$id" 2>&1)
+    fi
+    if [ $? = 0 ]; then
+        printf '{"ok":1}\n'
+    else
+        printf '{"ok":0,"error":%s}\n' "$(json_str "$(printf '%s\n' "$out" | tail -n1)")"
+    fi
+}
+
+m_sms_sync() {
+    setsid "$SMS" sync >/dev/null 2>&1 &
+    printf '{"ok":1,"started":1}\n'
+}
+
+m_sysinfo() {
+    "$DASH/dashboard-info" 2>/dev/null || printf '{"error":"dashboard-info failed"}\n'
+}
+
+do_list() {
+    cat <<EOF
+{
+	"sysinfo": { },
+	"sim_pin_get": { "slot": "String" },
+	"sim_pin_set": { "slot": "String", "enabled": false, "pin": "String" },
+	"sim_pin_change": { "slot": "String", "pin": "String", "new_pin": "String" },
+	"sim_pin_unlock": { "slot": "String", "kind": "String", "pin": "String", "new_pin": "String" },
+	"sim_get": { },
+	"data_sim_get": { },
+	"v50_sim_get": { },
+	"data_sim_set": { "target": "String" },
+	"data_sim_status": { "id": "String" },
+	"sim_radio_get": { },
+	"sim_radio_set": { "slot": "String", "enabled": false, "confirm": false },
+	"sim_dsds_set": { "enabled": false, "confirm": false },
+	"sim_radio_status": { "id": "String" },
+	"status": { "slot": "String" },
+	"rates": { },
+	"cells": { "slot": "String" },
+	"signal": { "slot": "String" },
+	"act": { "op": "String", "arg": "String", "slot": "String" },
+	"at": { "cmd": "String", "slot": "String" },
+	"at_history": { "slot": "String" },
+	"lock_get": { "fresh": "String", "slot": "String" },
+	"lock_set": { "kind": "String", "val": "String", "slot": "String" },
+	"lock_status": { "id": "String", "slot": "String" },
+	"sms_list": { "page": "String", "slot": "String" },
+	"sms_show": { "id": "String", "slot": "String" },
+	"sms_send": { "num": "String", "text": "String", "slot": "String" },
+	"sms_job": { "slot": "String" },
+	"sms_delete": { "id": "String", "sim": "String", "slot": "String" },
+	"sms_sync": { "slot": "String" },
+	"forward_get": { "profile": "String" },
+	"cpu_get": { },
+	"cpu_apply": { "payload": "String" },
+	"cpu_voltage_get": { },
+	"cpu_voltage_save": { "payload": "String" },
+	"forward_status": { "profile": "String" },
+	"forward_set": { "payload": "String" },
+	"forward_test": { "profile": "String" },
+	"forward_log_clear": { },
+	"traffic_export": { "slot": "String", "backup": false },
+	"traffic_import": { "slot": "String", "csv": "String", "mode": "String", "confirm": false },
+	"wifi_sleep_get": { },
+	"wifi_sleep_set": { "minutes": "String" },
+	"traffic_policy_get": { "slot": "String" },
+	"traffic_policy_set": { "payload": "String" },
+	"traffic_policy_run": { "confirm": false },
+	"traffic_get": { "slot": "String" },
+	"traffic_set": { "payload": "String", "slot": "String" },
+	"traffic_clear": { "confirm": false, "slot": "String" },
+	"ttl_get": { },
+	"ttl_set": { "value": "String" },
+	"button_get": {},
+	"button_set": { "long": "String", "long_command": "String", "double": "String", "double_command": "String", "power_double": "String", "power_double_command": "String" },
+	"usb_get": { },
+	"usb_set": { "kind": "String", "value": "String", "scope": "String", "auto": "String" },
+	"apn_get": { "slot": "String" },
+	"apn_set": { "action": "String", "payload": "String", "slot": "String" },
+	"usb_net_list": { },
+	"usb_net_add": { "iface": "String" }
+}
+EOF
+}
+
+LASTLOG=$DIR/last-outputs.log
+run_m() {
+    local out
+    out=$(eval "$2" 2>/dev/null)
+    printf '=== %s %s len=%s\n%s\n' "$(date '+%m-%d %H:%M:%S')" "$1" "${#out}" "$out" >> "$LASTLOG" 2>/dev/null
+    tail -n 400 "$LASTLOG" > "$LASTLOG.t" 2>/dev/null && mv "$LASTLOG.t" "$LASTLOG"
+    printf '%s\n' "$out"
+}
+
+case "${1:-}" in
+sms-job)
+    run_sms_job
+    ;;
+list)
+    do_list
+    ;;
+call)
+    case ${2:-} in
+        sysinfo)    run_m sysinfo    'm_sysinfo' ;;
+        sim_get)
+            slots=$(uci -q get unisoc_modem.main.sim_slots); [ "$slots" = 2 ] || slots=1
+            [ "${BIXI_OWRT_ANDROID_HOST:-0}" != "1" ] || slots=2
+            card=$(uci -q get unisoc_modem.main.data_sim); [ "$card" = 1 ] || card=0
+            actual=$(cat /run/mu300-data-sim-actual 2>/dev/null)
+            case "$actual" in 0|1) ;; *) actual=null;; esac
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                physical='{"supported":false}'
+            else
+                physical=$(/opt/mu300/bin/mu300-v50-sim status) || physical='{}'
+            fi
+            printf '{"ok":1,"slots":%s,"saved_sim":%s,"actual_sim":%s,"physical":%s}\n' "$slots" "$card" "$actual" "$physical"
+            ;;
+        ttl_get) "$DASH/ttl" get ;;
+        ttl_set) "$DASH/ttl" set "$(inp '@.value')" ;;
+        apn_get) "$DASH/apn" get ;;
+        apn_set)
+            case $(inp '@.action') in
+                save|delete|apply|auto) inp '@.payload' | "$DASH/apn" "$(inp '@.action')" ;;
+                *) printf '{"ok":0,"error":"apn_invalid"}\n' ;;
+            esac ;;
+        data_sim_get) "$DASH/data-sim" get ;;
+        v50_sim_get)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                printf '{"supported":false}\n'
+            else
+                /opt/mu300/bin/mu300-v50-sim status
+            fi ;;
+        data_sim_set) "$DASH/data-sim" start "$(inp '@.target')" ;;
+        data_sim_status) "$DASH/data-sim" status "$(inp '@.id')" ;;
+        sim_radio_get) /opt/mu300/bin/mu300-sim-radio get ;;
+        sim_dsds_set)
+            case "$(inp '@.enabled'):$(inp '@.confirm')" in
+                true:true) "$DASH/data-sim" start dsds-1;;
+                false:true) "$DASH/data-sim" start dsds-0;;
+                *) printf '{"ok":0,"error":"无效的双卡模式参数"}\n';;
+            esac;;
+        sim_radio_set)
+            slot=$(inp '@.slot'); enabled=$(inp '@.enabled'); confirmed=$(inp '@.confirm')
+            case "$slot:$enabled:$confirmed" in
+                [01]:true:true) "$DASH/data-sim" start "radio-$slot-1";;
+                [01]:false:true) "$DASH/data-sim" start "radio-$slot-0";;
+                *) printf '{"ok":0,"error":"无效的射频控制参数"}\n';;
+            esac;;
+        sim_radio_status) "$DASH/data-sim" status "$(inp '@.id')" ;;
+        status)     run_m status     'm_status' ;;
+        cells)      m_status cells ;;
+        rates)      "$DASH/dashboard-rates" ;;
+        signal)     run_m signal     'm_signal' ;;
+        act)        run_m act        'm_act' ;;
+        at)         run_m at         'm_at' ;;
+        at_history) run_m at_history 'm_at_history' ;;
+        lock_get)
+            if [ "$(inp '@.fresh')" = "1" ]; then
+                run_m lock_get:fresh '"$DASH/lock" get fresh 2>/dev/null || printf "{\"error\":\"lock read failed\"}\n"'
+            else
+                run_m lock_get '"$DASH/lock" get 2>/dev/null || printf "{\"error\":\"lock read failed\"}\n"'
+            fi
+            ;;
+        lock_set)   run_m lock_set   'm_lock_set' ;;
+        lock_status) "$DASH/lock" status "$(inp '@.id')" ;;
+        sms_list)   run_m sms_list   'm_sms_list' ;;
+        sms_show)   run_m sms_show   'm_sms_show' ;;
+        sms_send)   run_m sms_send   'm_sms_send' ;;
+        sms_job)    m_sms_job ;;
+        sms_delete) run_m sms_delete 'm_sms_delete' ;;
+        sms_sync)   run_m sms_sync   'm_sms_sync' ;;
+        forward_get) "$DASH/sms-forward" get "$(inp '@.profile' shared)" ;;
+        cpu_get) "$DASH/cpu" get ;;
+        cpu_apply) inp '@.payload' | "$DASH/cpu" apply ;;
+        cpu_voltage_get)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                printf '{"ok":1,"supported":false,"domains":[]}\n'
+            else
+                "$DASH/cpu-voltage" get
+            fi ;;
+        cpu_voltage_save)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                printf '{"ok":0,"error":"当前高通 SM8750 平台不支持用户态电压调整"}\n'
+            else
+                inp '@.payload' | "$DASH/cpu-voltage" save
+            fi ;;
+        forward_log_clear) "$DASH/sms-forward" log-clear ;;
+        forward_status) "$DASH/sms-forward" status "$(inp '@.profile' shared)" ;;
+        forward_set)
+            payload=$(inp '@.payload')
+            printf '%s' "$payload" | "$DASH/sms-forward" set
+            ;;
+        forward_test)
+            profile=$(inp '@.profile' shared)
+            case "$profile" in shared|sim0) ;; sim1)
+                [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ] || [ "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)" = 2 ] || { printf '{"ok":0,"error":"invalid_config"}\n'; exit 0; } ;;
+                *) printf '{"ok":0,"error":"invalid_config"}\n'; exit 0 ;; esac
+            "$DASH/sms-forward" test-start "$profile"
+            ;;
+        traffic_export|traffic_import)
+            params=$(printf '%s' "$INPUT" | TRAFFIC_CSV_ACTION=$2 /usr/bin/ucode -e 'import * as fs from "fs"; let i=json(fs.stdin.read(262144) || "{}"); if (!(i.slot in ["0","1"])) exit(1); let slot=int(i.slot); print(sprintf("%J", getenv("TRAFFIC_CSV_ACTION") == "traffic_export" ? {slot,backup:i.backup === true} : {slot,csv:i.csv || "",mode:i.mode || "merge",confirm:i.confirm === true}));' 2>/dev/null) || { printf '{"ok":0,"error":"invalid_slot"}\n'; exit 0; }
+            case "$2" in traffic_export) method=export_csv;; *) method=import_csv;; esac
+            ubus -S -t 8 call unisoc.traffic "$method" "$params" 2>/dev/null || printf '{"ok":0,"error":"traffic_unavailable"}\n'
+            ;;
+        wifi_sleep_get)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                /usr/libexec/bixi-bridge-call '{"action":"hotspot_idle_get"}' 15000 2>/dev/null || printf '{"ok":false,"error":"bridge_unavailable"}\n'
+            else
+                ucode "$DASH/wifi-sleep" get
+            fi ;;
+        wifi_sleep_set)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                m=$(inp '@.minutes')
+                case "$m" in ''|*[!0-9]*) printf '{"ok":false,"error":"idle_invalid"}\n' ;; *) /usr/libexec/bixi-bridge-call "{\"action\":\"hotspot_idle_set\",\"minutes\":$m}" 15000 2>/dev/null || printf '{"ok":false,"error":"bridge_unavailable"}\n' ;; esac
+            else
+                ucode "$DASH/wifi-sleep" set "$(inp '@.minutes')"
+            fi ;;
+        traffic_policy_get)
+            printf '%s' "$INPUT" | /usr/bin/ucode "$DASH/traffic-policy" get || : ;;
+        traffic_policy_set)
+            inp '@.payload' | /usr/bin/ucode "$DASH/traffic-policy" set || : ;;
+        traffic_policy_run)
+            printf '%s' "$INPUT" | /usr/bin/ucode "$DASH/traffic-policy" run || : ;;
+        traffic_get)
+            ubus -S -t 8 call unisoc.traffic get "{\"slot\":${MU300_SIM_SLOT:-0}}" 2>/dev/null || printf '{"error":"traffic_unavailable"}\n'
+            ;;
+        traffic_set)
+            params=$(printf '%s' "$INPUT" | /usr/bin/ucode -e 'import * as fs from "fs"; let i=json(fs.stdin.read(32768) || "{}"); print(sprintf("%J", {payload:i.payload,slot:int(getenv("MU300_SIM_SLOT") || 0)}));' 2>/dev/null) || { printf '{"ok":0,"error":"invalid_config"}\n'; exit 0; }
+            ubus -S -t 8 call unisoc.traffic set "$params" 2>/dev/null || printf '{"ok":0,"error":"traffic_unavailable"}\n'
+            ;;
+        traffic_clear)
+            case $(inp '@.confirm') in true) confirm=true ;; *) confirm=false ;; esac
+            ubus -S -t 8 call unisoc.traffic clear "{\"confirm\":$confirm,\"slot\":${MU300_SIM_SLOT:-0}}" 2>/dev/null || printf '{"ok":0,"error":"traffic_unavailable"}\n'
+            ;;
+        button_get)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                printf '{"ok":1,"supported":false}\n'
+            else
+                "$DASH/buttons" get
+            fi ;;
+        button_set)
+            if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
+                printf '{"ok":0,"error":"当前 Android 宿主机不支持自定义路由物理按键"}\n'
+            else
+                printf '%s' "$INPUT" | "$DASH/buttons" set
+            fi ;;
+        usb_get)    run_m usb_get    '"$DASH/device-usb" get' ;;
+        usb_set)
+            kind=$(inp '@.kind'); value=$(inp '@.value'); scope=$(inp '@.scope'); auto=$(inp '@.auto')
+            case $kind in
+                role) run_m usb_set:role '"$DASH/device-usb" set-role "$value" "$auto"' ;;
+                net)  run_m usb_set:net  '"$DASH/device-usb" set-net "$value" "$scope" "$auto"' ;;
+                lan-auto) run_m usb_set:lan-auto '"$DASH/device-usb" set-lan-auto "$value"' ;;
+                *)    printf '{"ok":0,"error":"unknown USB setting"}\n' ;;
+            esac ;;
+        usb_net_list) run_m usb_net_list '"$DASH/device-usb" net-list' ;;
+        usb_net_add)  iface=$(inp '@.iface'); run_m usb_net_add '"$DASH/device-usb" net-add "$iface"' ;;
+        *)          printf '{"ok":0,"error":"no such method"}\n' ;;
+    esac
+    ;;
+*)
+    echo "usage: $0 {list|call <method>}" >&2
+    exit 2
+    ;;
+esac

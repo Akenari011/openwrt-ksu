@@ -47,10 +47,41 @@ function read_wan_json() {
     try { return json(raw); } catch (e) { return null; }
 }
 
+function parse_flags(fl) {
+    if (!fl) return null;
+    if (whole(fl, /^0[xX][0-9a-fA-F]+$/)) return int(fl, 16);
+    if (whole(fl, /^[0-9]+$/)) return int(fl, 10);
+    return null;
+}
+
+function dev_is_up(name) {
+    let fl = trim(fs.readfile(NET + '/' + name + '/flags') || '');
+    let v = parse_flags(fl);
+    if (v != null) return (v & 1) != 0;
+    let op = trim(fs.readfile(NET + '/' + name + '/operstate') || '');
+    return op == 'up' || op == 'unknown';
+}
+
+function find_active_rmnet() {
+    let best = '', best_bytes = -1;
+    for (let p in fs.glob(NET + '/rmnet_data*') || []) {
+        let m = match(p, /\/(rmnet_data[0-9]+)$/);
+        if (!m) continue;
+        let d = m[1];
+        if (!dev_is_up(d)) continue;
+        let rx = trim(fs.readfile(p + '/statistics/rx_bytes') || '');
+        let tx = trim(fs.readfile(p + '/statistics/tx_bytes') || '');
+        if (!whole(rx, /^[0-9]+$/) || !whole(tx, /^[0-9]+$/)) continue;
+        let tot = (+rx) + (+tx);
+        if (tot > best_bytes) { best_bytes = tot; best = d; }
+    }
+    return best;
+}
+
 uloop.init();
 const bus = ubus.connect(null, 2);
 if (!bus) die('Traffic ubus connection failed\n');
-const dual = (getenv('MU300_TRAFFIC_SIM_SLOTS') || uci.cursor().get('unisoc_modem', 'main', 'sim_slots')) == '2';
+const dual = IS_ANDROID_HOST || (getenv('MU300_TRAFFIC_SIM_SLOTS') || uci.cursor().get('unisoc_modem', 'main', 'sim_slots')) == '2';
 let mapping = [];
 try { mapping = json(getenv('MU300_TRAFFIC_DEVICES') || '[]'); } catch(e) {}
 function mapped_device(slot) {
@@ -63,7 +94,7 @@ function ledger(slot, BASE, RUN) {
     let db = core.restore(read_json_safe(RUN + '/state.json'), read_json_safe(BASE + '/state.json'), time());
     if (db.version != 1 || type(db.days) != 'object' || type(db.months) != 'object')
         db = core.restore(null, null, time());
-    db.config = core.config(db.config);
+    try { db.config = core.config(db.config); } catch (e) { db.config = core.config({}); }
     let saved_at = 0, storage_error = false, resolved = '', resolve_at = 0;
 
     function resolve_device(now) {
@@ -76,13 +107,12 @@ function ledger(slot, BASE, RUN) {
                 let dev = (type(wan.iface) == 'string' && whole(wan.iface, /^[a-zA-Z0-9_.:-]{1,15}$/)) ? wan.iface : '';
                 if (!dev && type(wan.default_iface) == 'string' && whole(wan.default_iface, /^rmnet_data[0-9]+$/))
                     dev = wan.default_iface;
-                let active = (wan.data_enabled !== false && wan.data_state != 'disabled') ||
-                             (dev != '' && whole(dev, /^rmnet_data[0-9]+$/) && wan.default_iface === dev);
-                if (dev && active) {
-                    let act = (wan.active_slot == 0 || wan.active_slot == 1) ? int(wan.active_slot) : 0;
-                    if (act == slot) return dev;
-                    return '';
-                }
+                let data_en = (wan.data_enabled !== false && wan.data_state != 'disabled');
+                let act = (wan.active_slot == 0 || wan.active_slot == 1) ? int(wan.active_slot) : 0;
+                if (act != slot) return '';
+                if (!dev && data_en && wan.up === true) dev = find_active_rmnet();
+                let active = data_en || (dev != '' && whole(dev, /^rmnet_data[0-9]+$/) && wan.default_iface === dev);
+                if (dev && active) return dev;
             }
             return '';
         }
@@ -137,10 +167,11 @@ function ledger(slot, BASE, RUN) {
     function sample(force) {
         let now = time();
         let snap = snapshot(now);
-        // CRITICAL: When Android reassigns a different dynamic rmnet_dataN interface (or recreates ifindex),
-        // establish a clean baseline first so pre-existing kernel counters on the new interface are NEVER
-        // added as a giant fake spike in today's traffic ledger!
-        if (snap && db.last && (db.last.device != snap.device || db.last.ifindex != snap.ifindex)) {
+        // CRITICAL: Re-establish baseline whenever:
+        // 1) this slot transitions from inactive -> active (!db.available && snap), preventing SIM1->SIM2
+        //    shared rmnet_dataN reuse from double-counting the previous SIM's bytes, OR
+        // 2) Android reassigns a different dynamic rmnet_dataN interface / recreates ifindex.
+        if (snap && (!db.available || !db.last || db.last.device != snap.device || db.last.ifindex != snap.ifindex)) {
             db.last = { boot: snap.boot, ifindex: snap.ifindex, device: snap.device,
                 rx: snap.rx, tx: snap.tx, at: now };
         }
@@ -255,7 +286,13 @@ function policy_tick() {
         if (!policy.needed(read_json_safe(BASE + '/policy.json'), read_json_safe(BASE + '/policy-state.json'))) return;
     } catch(e) {}
     policy_job = uloop.process('/usr/bin/ucode', ['/usr/libexec/unisoc-modem/traffic-policy', 'tick'], {
-        PATH: '/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin', MU300_TRAFFIC_DIR: BASE, MU300_TRAFFIC_RUN: RUN
+        PATH: '/usr/sbin:/usr/bin:/sbin:/bin:/opt/mu300/bin',
+        TZ: getenv('TZ') || 'CST-8',
+        MU300_TRAFFIC_DIR: BASE,
+        MU300_TRAFFIC_RUN: RUN,
+        MU300_WAN_JSON: WAN_JSON,
+        BIXI_OWRT_BRIDGE_SOCK: getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock',
+        BIXI_OWRT_ANDROID_HOST: IS_ANDROID_HOST ? '1' : '0'
     }, function() { policy_job = null; });
 }
 policy_tick();

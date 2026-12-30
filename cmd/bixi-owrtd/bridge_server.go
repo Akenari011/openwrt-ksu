@@ -407,8 +407,13 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 		}
 		return b.handleSmsSend(slot, jsonStr(req["num"]), jsonStr(req["text"]))
 	case "sms_delete":
+		hasSlot := req["slot"] != nil
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": false, "error": "slot must be 0 or 1"}
+		}
 		msgID := jsonInt(req["id"], -1)
-		return b.handleSmsDelete(msgID)
+		return b.handleSmsDelete(slot, hasSlot, msgID)
 
 	// TTL / Netperf / Accel / CPU / NFC / USB
 	case "ttl_get":

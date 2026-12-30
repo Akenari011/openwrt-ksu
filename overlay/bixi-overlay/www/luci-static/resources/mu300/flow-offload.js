@@ -44,14 +44,17 @@ function node(tag,text,cls) {const e=document.createElement(tag);if(text!=null)e
 function failure(state) {
  const keys={
   offload_invalid:'流量卸载设置无效',
+  network_invalid:'网络加速参数无效',
   offload_unsupported:'当前系统不提供流量卸载设置',
+  network_unsupported:'当前内核不支持所选加速项',
   offload_busy:'网络设置正在应用，请稍后重试',
   network_busy:'网络设置正在应用，请稍后重试',
   offload_read_failed:'无法读取流量卸载设置，请刷新重试',
   offload_save_failed:'无法保存流量卸载设置',
-  offload_apply_failed:'防火墙重载失败，流量卸载未应用'
+  offload_apply_failed:'防火墙重载失败，流量卸载未应用',
+  network_apply_failed:'内核未接受网络加速设置'
  };
- const base=t(keys[state && state.error] || '无法读取流量卸载设置，请刷新重试');
+ const base=t(keys[state && state.error] || (state && state.error) || '无法读取流量卸载设置，请刷新重试');
  const detail=state && state.detail ? (' ('+String(state.detail)+')') : '';
  return base+detail+(state && state.rollback===false?' · '+t('恢复原设置未完成，请刷新核对实际状态'):'');
 }

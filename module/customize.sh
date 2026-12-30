@@ -43,7 +43,7 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/bin/bixi-owrtd" 0 0 0755
 [ -f "$MODPATH/bin/bixi-lpac" ] && set_perm "$MODPATH/bin/bixi-lpac" 0 0 0755
 
-if [ -x "$BASE/rootfs/usr/libexec/bixi-container-init" ] && [ -d "$BASE/rootfs/www/luci-static/aurora" ]; then
+if [ -x "$BASE/rootfs/bin/busybox" ] && [ -x "$BASE/rootfs/usr/sbin/uhttpd" ] && [ -x "$BASE/rootfs/usr/libexec/bixi-container-init" ] && [ -d "$BASE/rootfs/www/luci-static/aurora" ]; then
     ui_print "- Existing OpenWrt rootfs detected; refreshing overlay offline in-place (configs preserved)..."
     "$BASE/bin/bixi-owrtd" bootstrap --no-start --offline || ui_print "! Overlay refresh deferred; run bootstrap after reboot."
 else

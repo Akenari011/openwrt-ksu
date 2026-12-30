@@ -14,13 +14,13 @@ echo "==> 1. Running Go vet/tests & cross-compiling ARM64 static bixi-owrtd..."
 (
   cd "$ROOT/cmd/bixi-owrtd"
   go vet ./...
-  go test -v -race ./...
+  go test -count=1 -v -race ./...
   mkdir -p "$MOD/bin"
   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o "$MOD/bin/bixi-owrtd" .
 )
 
 echo "==> 1b. Syncing & verifying static ARM64 bixi-lpac (QMI-QRTR + HTTP-stdio)..."
-if [ ! -x "$ROOT/assets/bin/bixi-lpac" ]; then
+if [ ! -x "$ROOT/assets/bin/bixi-lpac" ] || [ "$ROOT/third_party/bixi-euicc/bixi-lpac-qmi-qrtr.c" -nt "$ROOT/assets/bin/bixi-lpac" ]; then
   "$ROOT/scripts/build_bixi_lpac.sh" "$ROOT/assets/bin/bixi-lpac"
 fi
 readelf -h "$ROOT/assets/bin/bixi-lpac" | grep -q "AArch64"
@@ -73,7 +73,7 @@ chmod 0600 "$STAGE/etc/config/unisoc_apn" "$STAGE/etc/config/mu300-charge" 2>/de
 for f in \
   "$STAGE/sbin/logread" \
   "$STAGE/usr/libexec/bixi-container-init" \
-  "$STAGE/usr/libexec/rpcd/bixi-wifi" \
+  "$STAGE"/usr/libexec/rpcd/* \
   "$STAGE"/usr/libexec/unisoc-modem/* \
   "$MOD/customize.sh" "$MOD/service.sh" "$MOD/action.sh" "$MOD/uninstall.sh"; do
   [ -f "$f" ] || continue
@@ -85,20 +85,43 @@ for f in \
   esac
 done
 
-# Validate JSON files in menu.d / acl.d
-python3 - "$STAGE" <<'PY'
-import json, pathlib, sys
+# Validate JSON files in menu.d / acl.d and guard against invalid rpcd schema / /dev/stdin regressions
+python3 - "$STAGE" "$ROOT/overlay/bixi-overlay" <<'PY'
+import json, pathlib, re, sys
 stage = pathlib.Path(sys.argv[1])
+bixi = pathlib.Path(sys.argv[2])
 for sub in ("usr/share/luci/menu.d", "usr/share/rpcd/acl.d"):
     for p in sorted((stage / sub).glob("*.json")):
         json.loads(p.read_text(encoding="utf-8"))
-print("All menu.d / acl.d JSON files are valid.")
+
+# Guard against /dev/stdin or decimal int(fl) flags bug in bixi-overlay ucode scripts
+for p in sorted(bixi.rglob("*")):
+    if not p.is_file():
+        continue
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        continue
+    if head.startswith("#!/usr/bin/ucode") or p.suffix == ".uc":
+        if "/dev/stdin" in head:
+            raise SystemExit(f"FORBIDDEN /dev/stdin in ucode script: {p}")
+        if re.search(r'\bint\s*\(\s*fl\s*\)', head):
+            raise SystemExit(f"FORBIDDEN non-hex int(fl) in ucode script: {p}")
+
+# Guard against string-typed Boolean/Number/Array in rpcd list schemas
+for p in sorted((stage / "usr/libexec/rpcd").glob("*")):
+    if not p.is_file():
+        continue
+    txt = p.read_text(encoding="utf-8", errors="ignore")
+    if re.search(r':\s*"(?:Boolean|Number|Array)"', txt):
+        raise SystemExit(f"FORBIDDEN rpcd schema literal type in {p}")
+print("All menu.d / acl.d JSON & rpcd/ucode static guards passed.")
 PY
 
-# Validate all overridden JS files with node --check
+# Validate all JS files in staged www (excluding vendor/) with node --check
 while IFS= read -r -d '' jsf; do
   node --check "$jsf"
-done < <(find "$ROOT/overlay/bixi-overlay/www" -type f -name '*.js' -print0)
+done < <(find "$STAGE/www" -type f -name '*.js' ! -path '*/vendor/*' -print0)
 
 echo "==> 4. Packing overlay.tar.gz & syncing bundled APKs..."
 mkdir -p "$MOD/assets/apks"

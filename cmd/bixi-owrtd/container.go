@@ -372,27 +372,29 @@ func downloadVerified(urls []string, dst, wantSHA string, logw io.Writer) error 
 	return fmt.Errorf("download %s failed: %w", filepath.Base(dst), lastErr)
 }
 
-// extractTarGz safely extracts a tar.gz archive strictly inside dstDir, preserving modes & symlinks.
-func extractTarGz(tarPath, dstDir string) error {
+// extractTarGz safely extracts a tar.gz archive strictly inside dstDir, preserving modes & symlinks,
+// and returns the list of extracted regular/symlink relative paths for manifest tracking.
+func extractTarGzWithManifest(tarPath, dstDir string) ([]string, error) {
 	f, err := os.Open(tarPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer f.Close()
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	cleanRoot := filepath.Clean(dstDir)
+	var files []string
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 		name := filepath.Clean(hdr.Name)
 		name = strings.TrimPrefix(name, "/")
@@ -400,62 +402,149 @@ func extractTarGz(tarPath, dstDir string) error {
 			continue
 		}
 		if name == ".." || strings.HasPrefix(name, "../") {
-			return fmt.Errorf("unsafe tar path: %s", hdr.Name)
+			return nil, fmt.Errorf("unsafe tar path: %s", hdr.Name)
 		}
 		target := filepath.Join(cleanRoot, name)
 		if !strings.HasPrefix(target, cleanRoot+string(os.PathSeparator)) && target != cleanRoot {
-			return fmt.Errorf("tar path escapes root: %s", hdr.Name)
+			return nil, fmt.Errorf("tar path escapes root: %s", hdr.Name)
 		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
+			if fi, lerr := os.Lstat(target); lerr == nil && !fi.IsDir() {
+				_ = os.RemoveAll(target)
+			}
 			if err := os.MkdirAll(target, os.FileMode(hdr.Mode)&0o7777); err != nil {
-				return err
+				return nil, err
 			}
 			_ = os.Chmod(target, os.FileMode(hdr.Mode)&0o7777)
 		case tar.TypeReg, tar.TypeRegA:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
-			_ = os.Remove(target)
+			_ = os.RemoveAll(target)
 			out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o7777)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if _, err := io.Copy(out, tr); err != nil {
 				out.Close()
-				return err
+				return nil, err
 			}
 			if err := out.Close(); err != nil {
-				return err
+				return nil, err
 			}
 			_ = os.Chmod(target, os.FileMode(hdr.Mode)&0o7777)
+			files = append(files, name)
 		case tar.TypeSymlink:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
-			_ = os.Remove(target)
+			_ = os.RemoveAll(target)
 			if err := os.Symlink(hdr.Linkname, target); err != nil {
-				return err
+				return nil, err
 			}
+			files = append(files, name)
 		case tar.TypeLink:
 			cleanLink := strings.TrimPrefix(filepath.Clean(hdr.Linkname), "/")
 			if cleanLink == ".." || strings.HasPrefix(cleanLink, "../") {
-				return fmt.Errorf("unsafe tar hardlink: %s", hdr.Linkname)
+				return nil, fmt.Errorf("unsafe tar hardlink: %s", hdr.Linkname)
 			}
 			linkTarget := filepath.Join(cleanRoot, cleanLink)
 			if !strings.HasPrefix(linkTarget, cleanRoot+string(os.PathSeparator)) {
-				return fmt.Errorf("tar hardlink escapes root: %s", hdr.Linkname)
+				return nil, fmt.Errorf("tar hardlink escapes root: %s", hdr.Linkname)
 			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
+				return nil, err
 			}
-			_ = os.Remove(target)
+			_ = os.RemoveAll(target)
 			if err := os.Link(linkTarget, target); err != nil {
-				return err
+				return nil, err
+			}
+			files = append(files, name)
+		}
+	}
+	return files, nil
+}
+
+func extractTarGz(tarPath, dstDir string) error {
+	_, err := extractTarGzWithManifest(tarPath, dstDir)
+	return err
+}
+
+func isProtectedUserRelPath(rel string) bool {
+	rel = strings.TrimPrefix(filepath.Clean(rel), "/")
+	for _, pref := range []string{
+		"etc/config/",
+		"etc/shadow",
+		"etc/crontabs/",
+		"etc/mu300/",
+		"etc/unisoc-modem/",
+	} {
+		if rel == strings.TrimSuffix(pref, "/") || strings.HasPrefix(rel, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanupObsoleteOverlayFiles(baseDir, rootfs string, newFiles []string) {
+	manifestPath := filepath.Join(baseDir, "state", "overlay.manifest")
+	newSet := make(map[string]bool, len(newFiles))
+	for _, f := range newFiles {
+		newSet[filepath.Clean(f)] = true
+	}
+	if oldRaw, err := os.ReadFile(manifestPath); err == nil {
+		for _, ln := range strings.Split(string(oldRaw), "\n") {
+			rel := strings.TrimSpace(ln)
+			if rel == "" || newSet[rel] || isProtectedUserRelPath(rel) {
+				continue
+			}
+			clean := filepath.Clean(rel)
+			if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+				continue
+			}
+			target := filepath.Join(rootfs, clean)
+			if strings.HasPrefix(target, filepath.Clean(rootfs)+string(os.PathSeparator)) {
+				_ = os.Remove(target)
 			}
 		}
 	}
-	return nil
+	_ = os.MkdirAll(filepath.Dir(manifestPath), 0o750)
+	_ = os.WriteFile(manifestPath+".tmp", []byte(strings.Join(newFiles, "\n")+"\n"), 0o644)
+	_ = os.Rename(manifestPath+".tmp", manifestPath)
+}
+
+func writeBootstrapStatus(baseDir, state, phase, errMsg string, startedAt int64) {
+	runDir := filepath.Join(baseDir, "run")
+	_ = os.MkdirAll(runDir, 0o750)
+	now := time.Now().Unix()
+	if startedAt <= 0 {
+		startedAt = now
+	}
+	obj := map[string]any{
+		"state":      state,
+		"phase":      phase,
+		"started_at": startedAt,
+		"updated_at": now,
+		"pid":        os.Getpid(),
+	}
+	if state == "ok" || state == "error" {
+		obj["finished_at"] = now
+	}
+	if errMsg != "" {
+		obj["error"] = errMsg
+	}
+	_ = writeJSONAtomic(filepath.Join(runDir, "bootstrap.status"), obj)
+	// Maintain legacy bootstrap.done compatibility (cleared on start, written on finish)
+	donePath := filepath.Join(runDir, "bootstrap.done")
+	switch state {
+	case "running":
+		_ = os.Remove(donePath)
+	case "ok":
+		_ = os.WriteFile(donePath, []byte("0\n"), 0o644)
+	case "error":
+		_ = os.WriteFile(donePath, []byte("1\n"), 0o644)
+	}
 }
 
 func copyFileOrSymlink(src, dst string, lfi os.FileInfo) error {
@@ -467,7 +556,7 @@ func copyFileOrSymlink(src, dst string, lfi os.FileInfo) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		_ = os.Remove(dst)
+		_ = os.RemoveAll(dst)
 		return os.Symlink(ln, dst)
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -478,6 +567,7 @@ func copyFileOrSymlink(src, dst string, lfi os.FileInfo) error {
 		return err
 	}
 	defer in.Close()
+	_ = os.RemoveAll(dst)
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, lfi.Mode().Perm())
 	if err != nil {
 		return err
@@ -541,6 +631,13 @@ func stageBundledApks(apksDir, rootfs string) int {
 }
 
 func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, offline bool, logw io.Writer) error {
+	startedAt := time.Now().Unix()
+	writeBootstrapStatus(baseDir, "running", "preparing", "", startedAt)
+	fail := func(err error) error {
+		writeBootstrapStatus(baseDir, "error", "failed", err.Error(), startedAt)
+		return err
+	}
+
 	rootfs := filepath.Join(baseDir, "rootfs")
 	runDir := filepath.Join(baseDir, "run")
 	cacheDir := filepath.Join(baseDir, "cache")
@@ -549,20 +646,21 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, offline bool
 	apksDir := filepath.Join(assetsDir, "apks")
 
 	if _, err := os.Stat(overlayTar); err != nil {
-		return fmt.Errorf("missing bundled overlay archive: %s", overlayTar)
+		return fail(fmt.Errorf("missing bundled overlay archive: %s", overlayTar))
 	}
 	if err := os.MkdirAll(runDir, 0o750); err != nil {
-		return err
+		return fail(err)
 	}
 
 	upgrade := !fresh && isRootfsInstalled(rootfs)
 	var keepDir string
 	if upgrade {
+		writeBootstrapStatus(baseDir, "running", "backup", "", startedAt)
 		fmt.Fprintln(logw, "==> Existing OpenWrt rootfs detected: performing in-place upgrade (preserving user configs, SMS pool, battery/traffic history, crontabs)")
 		var err error
 		keepDir, err = os.MkdirTemp(runDir, "keep-*")
 		if err != nil {
-			return err
+			return fail(err)
 		}
 		defer os.RemoveAll(keepDir)
 		preserve := []string{
@@ -582,26 +680,32 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, offline bool
 			}
 		}
 	} else {
+		if offline {
+			return fail(fmt.Errorf("离线模式不支持首次安装或重装 rootfs（请联网后重新初始化）"))
+		}
+		writeBootstrapStatus(baseDir, "running", "downloading", "", startedAt)
 		urls := append([]string{}, owrtMirrors...)
 		if customURL != "" {
 			urls = append([]string{customURL}, urls...)
 		}
 		tarPath := filepath.Join(cacheDir, owrtTarball)
 		if err := downloadVerified(urls, tarPath, owrtSHA256, logw); err != nil {
-			return err
+			return fail(err)
 		}
+		writeBootstrapStatus(baseDir, "running", "extracting", "", startedAt)
 		fmt.Fprintf(logw, "==> Extracting OpenWrt %s ARM64 rootfs to %s\n", owrtVersion, rootfs)
 		if err := os.RemoveAll(rootfs); err != nil {
-			return err
+			return fail(err)
 		}
 		if err := os.MkdirAll(rootfs, 0o755); err != nil {
-			return err
+			return fail(err)
 		}
 		if err := extractTarGz(tarPath, rootfs); err != nil {
-			return fmt.Errorf("extract rootfs: %w", err)
+			return fail(fmt.Errorf("extract rootfs: %w", err))
 		}
 		seedTempCABundle(rootfs)
 		stageBundledApks(apksDir, rootfs)
+		writeBootstrapStatus(baseDir, "running", "installing_packages", "", startedAt)
 		fmt.Fprintln(logw, "==> Installing LuCI, ucode, Aurora 1.4.0, ip-full, conntrack, curl, msmtp, sqlite3-cli inside container...")
 		installScript := `
 set -e
@@ -651,15 +755,18 @@ rm -rf /root/bixi-apks
 rm -f /var/cache/apk/*.apk 2>/dev/null || true
 `
 		if err := runInContainer(baseDir, []string{"/bin/sh", "-c", installScript}, logw, logw, nil); err != nil {
-			return fmt.Errorf("apk install failed: %w", err)
+			return fail(fmt.Errorf("apk install failed: %w", err))
 		}
 	}
 
 	// Overlay luci-app-mu300 + bixi/overlay + Android adapters
+	writeBootstrapStatus(baseDir, "running", "applying_overlay", "", startedAt)
 	fmt.Fprintln(logw, "==> Applying luci-app-mu300 + openwrt-ksu overlay...")
-	if err := extractTarGz(overlayTar, rootfs); err != nil {
-		return fmt.Errorf("extract overlay: %w", err)
+	overlayFiles, err := extractTarGzWithManifest(overlayTar, rootfs)
+	if err != nil {
+		return fail(fmt.Errorf("extract overlay: %w", err))
 	}
+	cleanupObsoleteOverlayFiles(baseDir, rootfs, overlayFiles)
 
 	if upgrade && keepDir != "" {
 		_ = copyTree(keepDir, rootfs)
@@ -712,6 +819,7 @@ fi
 	}
 
 	// Configure uhttpd, default Aurora theme/zh_cn (preserving user customizations), CST-8, trimmed menus, storage skip list
+	writeBootstrapStatus(baseDir, "running", "finalizing", "", startedAt)
 	cfg := loadRuntimeConfig(baseDir)
 	fmt.Fprintf(logw, "==> Finalizing UCI config (port %d)...\n", cfg.Port)
 	cfgScript := fmt.Sprintf(`
@@ -720,9 +828,11 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mkdir -p /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/mu300/battery /etc/unisoc-modem/forward /etc/config /etc/rc.d /etc/crontabs
 printf "CST-8\n" > /etc/TZ
 if [ -f /etc/config/unisoc_modem ]; then
-    [ -n "$(uci -q get unisoc_modem.main.sms_command 2>/dev/null || true)" ] || uci set unisoc_modem.main.sms_command="/usr/libexec/bixi-sms"
+    # Force-align Android bridge core invariants across upgrades (prevents stale sim_slots=1 or old AT paths)
+    uci set unisoc_modem.main.sms_command="/usr/libexec/bixi-sms"
+    uci set unisoc_modem.main.sim_slots="2"
+    uci set unisoc_modem.main.at_backend="none"
     [ -n "$(uci -q get unisoc_modem.main.sms_pool 2>/dev/null || true)" ] || uci set unisoc_modem.main.sms_pool="/etc/mu300/sms"
-    [ -n "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null || true)" ] || uci set unisoc_modem.main.sim_slots="2"
     uci commit unisoc_modem
 fi
 [ -f /etc/config/uhttpd ] || printf "config uhttpd main\n" > /etc/config/uhttpd
@@ -790,12 +900,13 @@ if [ -f /www/luci-static/resources/view/status/include/25_storage.js ] && comman
         }
     ' 2>/dev/null || true
 fi
-rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* /var/luci-indexcache* /var/luci-modulecache/* 2>/dev/null || true
 `, cfg.Port)
 	if err := runInContainer(baseDir, []string{"/bin/sh", "-c", cfgScript}, logw, logw, nil); err != nil {
-		return fmt.Errorf("uci finalize failed: %w", err)
+		return fail(fmt.Errorf("uci finalize failed: %w", err))
 	}
 
+	writeBootstrapStatus(baseDir, "ok", "done", "", startedAt)
 	fmt.Fprintln(logw, "==> Bootstrap COMPLETE! OpenWrt 25.12.7 + Aurora 1.4.0 + openwrt-ksu is ready.")
 	return nil
 }

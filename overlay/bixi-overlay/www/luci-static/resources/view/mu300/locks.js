@@ -8,7 +8,15 @@
  * 模式 / 频段 / EN-DC / 小区锁定经 ubus mu300dash lock_set -> 宿主机 bixi-owrtd AF_QIPCRTR QMI NAS；
  * VoLTE / VoNR 由原厂 Android / HyperOS 协议栈托管并实时展示 IMS 注册态。 */
 
-var MODES = [ [ 'auto', '自动' ], [ '4g', '仅 4G' ], [ 'sa', '5G SA' ], [ 'nsa', '5G NSA' ] ];
+var MODES = [
+	[ 'auto', '自动' ],
+	[ '4g', '仅 4G' ],
+	[ 'sa', '5G SA' ],
+	[ 'nr_only', '仅 5G SA' ],
+	[ 'nsa', '5G NSA' ]
+];
+
+var NR_BAND_OPTIONS = [ '', 'n1', 'n3', 'n5', 'n7', 'n8', 'n20', 'n28', 'n38', 'n40', 'n41', 'n66', 'n71', 'n77', 'n78', 'n79' ];
 
 function inferBand(rat, ch) {
 	var n = Number(ch);
@@ -27,19 +35,28 @@ function inferBand(rat, ch) {
 		if (n >= 524000 && n <= 538000) return 'n7';
 		if (n >= 185000 && n <= 192000) return 'n8';
 		if (n >= 145800 && n <= 149200) return 'n12';
-		if (n >= 158200 && n <= 164200) return 'n20';
 		if (n >= 151600 && n <= 160600) return 'n28';
+		if (n >= 158200 && n <= 164200) return 'n20';
 		if (n >= 422000 && n <= 440000) return 'n66';
 		if (n >= 123400 && n <= 130400) return 'n71';
 		return '';
 	}
 	if (rat === 'lte') {
 		if (n >= 0 && n <= 599) return 'B1';
+		if (n >= 600 && n <= 1199) return 'B2';
 		if (n >= 1200 && n <= 1949) return 'B3';
+		if (n >= 1950 && n <= 2399) return 'B4';
 		if (n >= 2400 && n <= 2649) return 'B5';
 		if (n >= 2750 && n <= 3449) return 'B7';
 		if (n >= 3450 && n <= 3799) return 'B8';
+		if (n >= 5010 && n <= 5179) return 'B12';
+		if (n >= 5180 && n <= 5279) return 'B13';
+		if (n >= 5730 && n <= 5849) return 'B17';
+		if (n >= 5850 && n <= 5999) return 'B18';
+		if (n >= 6000 && n <= 6149) return 'B19';
 		if (n >= 6150 && n <= 6449) return 'B20';
+		if (n >= 8040 && n <= 8689) return 'B25';
+		if (n >= 8690 && n <= 9039) return 'B26';
 		if (n >= 9210 && n <= 9659) return 'B28';
 		if (n >= 36200 && n <= 36349) return 'B34';
 		if (n >= 37750 && n <= 38249) return 'B38';
@@ -48,8 +65,22 @@ function inferBand(rat, ch) {
 		if (n >= 39650 && n <= 41589) return 'B41';
 		if (n >= 41590 && n <= 43589) return 'B42';
 		if (n >= 55240 && n <= 56739) return 'B48';
+		if (n >= 66436 && n <= 67335) return 'B66';
+		if (n >= 68586 && n <= 68935) return 'B71';
 	}
 	return '';
+}
+
+function formatCellKey(key) {
+	var parts = String(key || '').split(':');
+	var rat = parts[0] === 'nr' ? '5G NR' : (parts[0] === 'lte' ? '4G LTE' : String(parts[0] || '').toUpperCase());
+	var fp = (parts[1] || '').split(',');
+	var band = fp[3] ? fp[3] : inferBand(parts[0], fp[0]);
+	var out = rat + (band ? ' · ' + band : '') + ' · 频点 ' + (fp[0] || '?');
+	if (fp[1] && fp[1] !== 'any') out += ' · PCI ' + fp[1];
+	else if (parts[0] === 'nr') out += '（仅锁频点）';
+	if (parts[0] === 'nr' && fp[2]) out += ' · SCS ' + fp[2] + 'kHz';
+	return out;
 }
 
 return view.extend({
@@ -86,7 +117,7 @@ return view.extend({
 
 <div class="mud-sec">
   <h3 class="mud-lock-heading"><span class="mud-heading-label">网络模式 · EN-DC</span><span class="mud-progress mud-lock-progress" id="mud-lock-progress" role="status"></span></h3>
-  <div class="mud-ctl" id="mud-lock-modes" style="grid-template-columns:repeat(4,1fr);max-width:520px"></div>
+  <div class="mud-ctl" id="mud-lock-modes" style="grid-template-columns:repeat(auto-fit,minmax(96px,1fr));max-width:600px"></div>
   <div class="mud-ctl" style="margin-top:7px;grid-template-columns:1fr 1fr;max-width:340px">
     <button class="mud-btn" id="mud-lock-endc">EN-DC</button>
     <button class="mud-btn" id="mud-lock-refresh">刷新锁定状态</button>
@@ -101,11 +132,11 @@ return view.extend({
 <div class="mud-sec">
   <h3>VoLTE · VoNR</h3>
   <div class="mud-note">由原厂 Android / HyperOS 协议栈托管（可在系统 SIM 卡设置中开关 VoLTE / VoNR）。</div>
-  ${['volte','vonr'].map(function(kind) {
-    var name = {volte:'VoLTE',vonr:'VoNR'}[kind];
-    return '<div class="mud-r mud-voice-row"><span class="mud-k">'+name+'</span>'+
-      '<span class="mud-v" id="mud-lock-'+kind+'-state">--</span>'+
-      '<button type="button" class="mud-btn mud-voice-switch" data-voice="'+kind+'" role="switch" aria-label="'+name+'" aria-checked="false" disabled>'+
+  ${['volte', 'vonr'].map(function(kind) {
+    var name = { volte: 'VoLTE', vonr: 'VoNR' }[kind];
+    return '<div class="mud-r mud-voice-row"><span class="mud-k">' + name + '</span>' +
+      '<span class="mud-v" id="mud-lock-' + kind + '-state">--</span>' +
+      '<button type="button" class="mud-btn mud-voice-switch" data-voice="' + kind + '" role="switch" aria-label="' + name + '" aria-checked="false" disabled style="display:none">' +
       '<span class="mud-voice-track" aria-hidden="true"></span></button></div>';
   }).join('')}
   <div class="mud-note">在 5G SA 驻网下自动优先使用 VoNR，4G 驻网下自动使用 VoLTE。</div>
@@ -143,7 +174,12 @@ return view.extend({
     </select>
     <input class="mud-cell-input" id="mud-cell-arfcn" type="number" min="0" max="3279165" inputmode="numeric" placeholder="频点 ARFCN / EARFCN" style="flex:1 1 135px;min-width:120px" />
     <input class="mud-cell-input" id="mud-cell-pci" type="number" min="0" max="1007" inputmode="numeric" placeholder="PCI (NR 可空仅锁频点)" style="flex:1 1 125px;min-width:110px" />
-    <select class="mud-cell-input" id="mud-cell-scs" style="flex:0 0 112px" title="子载波间隔 SCS（默认按频段自动推断：FDD=15kHz，TDD=30kHz）">
+    <select class="mud-cell-input" id="mud-cell-band" style="flex:0 0 108px" title="可选：若频点跨重叠 NR 频段，可手动指定频段">
+      ${NR_BAND_OPTIONS.map(function(b) {
+        return '<option value="' + b + '">' + (b ? b : '频段自动') + '</option>';
+      }).join('')}
+    </select>
+    <select class="mud-cell-input" id="mud-cell-scs" style="flex:0 0 106px" title="子载波间隔 SCS（默认按频段自动推断：FDD=15kHz，TDD=30kHz）">
       <option value="">SCS 自动</option>
       <option value="15">15 kHz</option>
       <option value="30">30 kHz</option>
@@ -183,13 +219,19 @@ return view.extend({
 			opts = opts || {};
 			var slot = M.selectedSlot();
 			opts.slot = slot;
-			return M.confirmBox(opts.title || ('应用「' + what + '」？'),
-				opts.message || (opts.noSfun ? '' : '将通过 QMI NAS 更新射频策略，蜂窝连接可能短暂重选。'),
-				{ danger: !opts.noSfun, okText: opts.okText || '应用' })
-				.then(function(go) {
-			if (self._disposed || !go || !root.isConnected) return;
-			if (M.selectedSlot() !== slot) { self.note('查看卡槽已改变，请重新确认操作', 'info'); return; }
-			applyNow(kind, val, what, opts); });
+			var defaultMsg = opts.noSfun
+				? '将更新当前 SIM 卡的蜂窝配置，可能引起短时网络重选。'
+				: '将通过高通 QMI NAS 更新射频策略，蜂窝连接可能短暂重选或中断。';
+			var isDanger = opts.danger !== undefined ? !!opts.danger : !opts.noSfun;
+			return M.confirmBox(
+				opts.title || (M.translate('应用「%s」？').replace('%s', what)),
+				opts.message || M.translate(defaultMsg),
+				{ danger: isDanger, okText: opts.okText || '应用' }
+			).then(function(go) {
+				if (self._disposed || !go || !root.isConnected) return;
+				if (M.selectedSlot() !== slot) { self.note('查看卡槽已改变，请重新确认操作', 'info'); return; }
+				applyNow(kind, val, what, opts);
+			});
 		};
 		var applyNow = function(kind, val, what, opts) {
 			if (self._applying) { self.note('另一项网络设置仍在执行，请稍后重试', 'info'); return; }
@@ -205,7 +247,7 @@ return view.extend({
 			};
 			var operation = opts.prepare ? Promise.resolve().then(opts.prepare).then(run) : run();
 			operation.then(function(r) {
-			if (self._disposed) return;
+				if (self._disposed) return;
 				r = r || {};
 				if (!r.ok) {
 					self._applying = false;
@@ -227,39 +269,59 @@ return view.extend({
 				var m = b.getAttribute('data-mode');
 				if (m === (self.lastLock && self.lastLock.mode && self.lastLock.mode.label)) return;
 				var btn = b;
-				apply('mode', m, '网络模式：' + b.textContent, { btn: btn, optimistic: function() {
-					Array.prototype.forEach.call(self.Q('lock-modes').querySelectorAll('.mud-btn'), function(x) {
-						x.className = x === btn ? 'mud-btn on' : 'mud-btn';
-					});
-				} });
+				apply('mode', m, M.translate('网络模式') + '：' + b.textContent, {
+					btn: btn,
+					danger: true,
+					message: '将通过高通 QMI NAS 切换当前 SIM 的网络制式，蜂窝可能短暂重选。',
+					optimistic: function() {
+						Array.prototype.forEach.call(self.Q('lock-modes').querySelectorAll('.mud-btn'), function(x) {
+							x.className = x === btn ? 'mud-btn on' : 'mud-btn';
+						});
+					}
+				});
 			};
 		});
 		this.Q('lock-endc').onclick = function() {
 			var on = self.lastLock && self.lastLock.endc === '1';
 			var btn = this;
-			apply('endc', on ? 'off' : 'on', on ? '关闭 EN-DC（NSA 锚点）' : '开启 EN-DC（NSA 锚点）',
-				{ btn: btn, noSfun: true, optimistic: function() {
+			apply('endc', on ? 'off' : 'on', on ? '关闭 EN-DC（NSA 锚点）' : '开启 EN-DC（NSA 锚点）', {
+				btn: btn,
+				noSfun: true,
+				message: on
+					? '关闭 EN-DC 后将停止通过 4G 锚点附加 5G NSA 载波，不影响纯 5G SA 驻网。'
+					: '开启 EN-DC 后允许在 4G 锚点下附加 5G NSA 载波。',
+				optimistic: function() {
 					btn.className = 'mud-btn' + (on ? '' : ' on');
 					btn.textContent = on ? 'EN-DC' : 'EN-DC ✓';
-				} });
+				}
+			});
 		};
 		this.Q('lock-auto-apply').onclick = function() {
 			var on = !self.lastLock || self.lastLock.auto_apply !== 0;
 			var btn = this;
-			apply('auto_apply', on ? 'off' : 'on', on ? '关闭开机自动应用' : '开启开机自动应用',
-				{ btn: btn, noSfun: true, optimistic: function() {
+			apply('auto_apply', on ? 'off' : 'on', on ? '关闭开机自动应用' : '开启开机自动应用', {
+				btn: btn,
+				noSfun: true,
+				message: on
+					? '关闭后下次开机将不再自动重放当前卡的锁定设置，已保存配置本身不会删除。'
+					: '开启后每次容器/守护启动将自动重放已保存的模式与频段锁定配置。',
+				optimistic: function() {
 					btn.className = 'mud-btn' + (on ? '' : ' on');
-					btn.textContent = on ? '开机自动应用' : '开机自动应用 ✓';
-				} });
+					btn.textContent = M.translate(on ? '开机自动应用' : '开机自动应用 ✓');
+				}
+			});
 		};
 		root.querySelectorAll('[data-voice]').forEach(function(btn) {
 			btn.onclick = function() {
 				var kind = btn.dataset.voice, state = (self.lastLock || {})[kind];
 				if (self._applying || btn.disabled || !state || typeof state.enabled !== 'boolean') return;
 				var val = state.enabled ? 'off' : 'on';
-				var name = {volte:'VoLTE',vonr:'VoNR'}[kind];
-				apply(kind, val, M.translate(val === 'on' ? '开启' : '关闭')+' '+name,
-					{btn:btn,noSfun:true});
+				var name = { volte: 'VoLTE', vonr: 'VoNR' }[kind];
+				apply(kind, val, M.translate(val === 'on' ? '开启' : '关闭') + ' ' + name, {
+					btn: btn,
+					noSfun: true,
+					message: '将修改 ' + name + ' 开关状态。'
+				});
 			};
 		});
 		this.Q('lock-refresh').onclick = function() {
@@ -267,11 +329,16 @@ return view.extend({
 			M.busy(btn, true);
 			self.note('正在直读调制解调器（QMI）…', 'busy');
 			L.resolveDefault(M.callLockFresh('1')).then(function(l) {
-			if (self._disposed) return;
+				if (self._disposed) return;
 				M.busy(btn, false);
-				self.lastLock = l || {};
+				l = l || {};
+				self.lastLock = l;
 				self.paint();
-				self.note('已刷新', 'success');
+				if (l.error) {
+					self.note('刷新失败：' + l.error, 'error');
+				} else {
+					self.note('已刷新', 'success');
+				}
 				var nb = self.Q('neigh');
 				if (nb && self.lastCell) nb.innerHTML = M.neighborRows(self.neighborCell || self.lastCell, self.lastLock.cells || []);
 			}, function() { M.busy(btn, false); self.note('刷新失败', 'error'); });
@@ -287,14 +354,15 @@ return view.extend({
 				if (self.lockSel[rat][b]) ch.className = 'mud-chip on';
 			});
 		};
-		[ 'nr', 'lte' ].forEach(function(rat) {
+		['nr', 'lte'].forEach(function(rat) {
 			self.Q('lock-' + rat + '-apply').disabled = true;
 			self.Q('lock-' + rat).textContent = M.translate('等待模组能力数据');
 		});
-		[ 'nr', 'lte' ].forEach(function(rat) {
+		['nr', 'lte'].forEach(function(rat) {
 			self.Q('lock-' + rat).addEventListener('click', function(ev) {
-				var ch = ev.target;
-				if (!ch.getAttribute || !ch.getAttribute('data-b')) return;
+				if (self._applying) return;
+				var ch = ev.target && ev.target.closest ? ev.target.closest('[data-b]') : ev.target;
+				if (!ch || !ch.getAttribute || !ch.getAttribute('data-b')) return;
 				var b = ch.getAttribute('data-b');
 				self.lockSel[rat][b] = !self.lockSel[rat][b];
 				ch.className = self.lockSel[rat][b] ? 'mud-chip on' : 'mud-chip';
@@ -306,31 +374,47 @@ return view.extend({
 		};
 		this.Q('lock-nr-apply').onclick = function() {
 			var sel = selBands('nr');
-			if (!sel.length) return apply('nr', '', 'NR 频段：恢复自动', { btn: this });
-			apply('nr', sel.join(','), 'NR 频段锁定：n' + sel.join(' n'), { btn: this });
+			if (!sel.length) return apply('nr', '', 'NR 频段：恢复自动', {
+				btn: this,
+				message: '将恢复当前 SIM 全部硬件支持的 5G NR 频段，蜂窝可能短暂重选。'
+			});
+			apply('nr', sel.join(','), 'NR 频段锁定：n' + sel.join(' n'), {
+				btn: this,
+				message: '将仅允许当前 SIM 接入所选 5G NR 频段，若周边无对应基站可能导致无法驻留 5G。'
+			});
 		};
 		this.Q('lock-lte-apply').onclick = function() {
 			var sel = selBands('lte');
-			if (!sel.length) return apply('lte', '', 'LTE 频段：恢复自动', { btn: this });
-			apply('lte', sel.join(','), 'LTE 频段锁定：B' + sel.join(' B'), { btn: this });
+			if (!sel.length) return apply('lte', '', 'LTE 频段：恢复自动', {
+				btn: this,
+				message: '将恢复当前 SIM 全部硬件支持的 4G LTE 频段，蜂窝可能短暂重选。'
+			});
+			apply('lte', sel.join(','), 'LTE 频段锁定：B' + sel.join(' B'), {
+				btn: this,
+				message: '将仅允许当前 SIM 接入所选 4G LTE 频段，若周边无对应基站可能导致无法驻留 4G。'
+			});
 		};
 
 		this.Q('lock-reset').onclick = function() {
 			apply('reset', 'auto', '清除当前 SIM 全部锁定', {
-				btn: this, noSfun: true, okText: '确认清除',
+				btn: this,
+				noSfun: true,
+				danger: true,
+				okText: '确认清除',
 				title: M.translate('清除 SIM %s 的全部锁定？').replace('%s', Number(M.selectedSlot()) + 1),
-				message: '恢复自动网络模式和全部支持频段、解除小区锁定并开启 EN-DC，仅清除当前卡的已保存锁定项。'
+				message: '恢复自动网络模式和全部支持频段、解除 NR/LTE 小区锁定并开启 EN-DC，仅清除当前卡的已保存锁定项；蜂窝会短暂重选。'
 			});
 		};
 
-		/* 切换手动锁小区制式时同步 SCS 可见性与 PCI 上限提示 */
-		var ratSel = this.Q('cell-rat'), scsSel = this.Q('cell-scs'), pciIn = this.Q('cell-pci');
+		/* 切换手动锁小区制式时同步频段/SCS 可见性与 PCI 上限提示 */
+		var ratSel = this.Q('cell-rat'), bandSel = this.Q('cell-band'), scsSel = this.Q('cell-scs'), pciIn = this.Q('cell-pci');
 		var syncCellForm = function() {
 			var isNr = !ratSel || ratSel.value === 'nr';
+			if (bandSel) bandSel.style.display = isNr ? '' : 'none';
 			if (scsSel) scsSel.style.display = isNr ? '' : 'none';
 			if (pciIn) {
 				pciIn.max = isNr ? '1007' : '503';
-				pciIn.placeholder = isNr ? 'PCI (0-1007, 可空)' : 'PCI (0-503, 必填)';
+				pciIn.placeholder = M.translate(isNr ? 'PCI (0-1007, 可空)' : 'PCI (0-503, 必填)');
 			}
 		};
 		if (ratSel) ratSel.onchange = syncCellForm;
@@ -343,8 +427,11 @@ return view.extend({
 			if (!btn || !btn.getAttribute || !btn.getAttribute('data-unlock')) return;
 			var rat = btn.getAttribute('data-unlock');
 			apply('cell', 'off-' + rat, '解除 ' + rat.toUpperCase() + ' 小区锁定', {
-				btn: btn, noSfun: true, okText: '确认解锁',
-				message: '将通过 QMI NAS 解除 ' + rat.toUpperCase() + ' 小区锁定，网络可能短暂重选。'
+				btn: btn,
+				noSfun: true,
+				danger: false,
+				okText: '确认解锁',
+				message: '将通过高通 QMI NAS 解除 ' + rat.toUpperCase() + ' 小区锁定，网络可能短暂重选。'
 			});
 		});
 
@@ -354,6 +441,7 @@ return view.extend({
 			var rat = (ratSel && ratSel.value) || 'nr';
 			var arfcn = String((self.Q('cell-arfcn') && self.Q('cell-arfcn').value) || '').trim();
 			var pci = String((pciIn && pciIn.value) || '').trim();
+			var band = String((bandSel && bandSel.value) || '').trim();
 			var scs = String((scsSel && scsSel.value) || '').trim();
 			if (!/^[0-9]+$/.test(arfcn)) { self.note('请输入有效的频点 (ARFCN / EARFCN)', 'error'); return; }
 			var arfcnNum = Number(arfcn);
@@ -375,14 +463,19 @@ return view.extend({
 			var key;
 			if (rat === 'nr') {
 				key = 'nr:' + arfcn + ',' + (pci !== '' ? pci : 'any');
-				if (scs !== '') key += ',' + scs;
+				if (band !== '') key += ',' + scs + ',' + band;
+				else if (scs !== '') key += ',' + scs;
 			} else {
 				key = 'lte:' + arfcn + ',' + pci;
 			}
-			var desc = (rat === 'nr' ? 'NR ' : 'LTE ') + '频点 ' + arfcn +
-				(pci !== '' ? (' · PCI ' + pci) : '（仅锁频点）') +
-				(rat === 'nr' && scs !== '' ? (' · SCS ' + scs + 'kHz') : '');
-			apply('cell', key, '小区锁定：' + desc, { btn: this, noSfun: true });
+			var desc = formatCellKey(key);
+			apply('cell', key, '小区锁定：' + desc, {
+				btn: this,
+				noSfun: true,
+				danger: true,
+				okText: '锁定',
+				message: '目标：' + desc + '\n将通过高通 QMI NAS 锁定该小区，若目标小区不可达将导致断网，需解锁恢复。'
+			});
 		};
 
 		/* 邻区表逐行一键锁定（委托） */
@@ -391,7 +484,14 @@ return view.extend({
 			var btn = ev.target && ev.target.closest ? ev.target.closest('[data-lock]') : ev.target;
 			if (!btn || !btn.getAttribute || !btn.getAttribute('data-lock')) return;
 			var key = btn.getAttribute('data-lock');
-			apply('cell', key, '锁定小区 ' + key.replace(':', ' '), { btn: btn, noSfun: true });
+			var desc = formatCellKey(key);
+			apply('cell', key, '锁定小区 ' + desc, {
+				btn: btn,
+				noSfun: true,
+				danger: false,
+				okText: '锁定',
+				message: '目标：' + desc + '\n将通过高通 QMI NAS 锁定该邻区，蜂窝可能短暂重选。'
+			});
 		});
 
 		this.loading('serving', true);
@@ -506,15 +606,38 @@ return view.extend({
 			return;
 		}
 		var nr5g = (c.nr5g && typeof c.nr5g === 'object') ? c.nr5g : {};
-		var hasNr = !!(c.nr && (c.nr.band || c.nr.arfcn != null || c.nr.rsrp != null));
+		var lteCarriers = (c.lte && Array.isArray(c.lte.carriers))
+			? c.lte.carriers.filter(function(item) { return item && (item.band || item.earfcn != null); }) : [];
+		/* 严格 3GPP 制式判定：禁孤立 rsrp 造 NR；5G-A 仅纯 SA；纯 LTE 绝不标 5G */
+		var hasNr = !!(c.nr && (c.nr.band || c.nr.arfcn != null));
 		var hasLte = !!(c.lte && (c.lte.band || c.lte.earfcn != null));
-		var is5ga = !!(hasNr && (c['5ga'] || nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
-		var ratTxt = hasNr ? (hasLte ? (is5ga ? '5G-A NSA' : '5G NSA') : (is5ga ? '5G-A SA' : '5G SA')) : 'LTE';
+		var is5ga = !!(hasNr && !hasLte && (c['5ga'] || nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
+		var ratTxt;
+		if (c.sim_absent) {
+			ratTxt = M.translate('未插卡');
+		} else if (c.cfun === 0 && !hasNr && !hasLte) {
+			ratTxt = M.translate('无线电已关');
+		} else if (hasNr && hasLte) {
+			ratTxt = '5G NSA';
+		} else if (hasNr) {
+			ratTxt = is5ga ? '5G-A' : '5G SA';
+		} else if (hasLte) {
+			var act = (c.operator && c.operator.act != null ? c.operator.act : (c.reg && c.reg.act));
+			var hasLteCa = lteCarriers.length > 1 || !!(c.lte && c.lte.ca);
+			if (act >= 2 && act <= 6) ratTxt = '3G';
+			else if (act === 0 || act === 1) ratTxt = '2G';
+			else ratTxt = hasLteCa ? '4G+' : '4G';
+		} else {
+			ratTxt = M.translate('未驻网');
+		}
 		var sig = c.sig || {}, label = M.qLabel(sig.rsrp, sig.rsrq, sig.sinr);
 		var operName = M.carrierName(c.operator);
-		if (operName === '--' && c.ident && c.ident.imsi)
-			operName = M.translate(M.PLMN_CN[c.ident.imsi.substring(0, 5)] || c.ident.imsi.substring(0, 5));
-		this.Q('srv-rat').textContent = ratTxt + (nr5g.ca_count >= 2 ? (' · ' + nr5g.ca_count + 'CC') : '') + ' · ' + operName;
+		if (operName === '--' && c.ident && c.ident.imsi) {
+			var imsi = String(c.ident.imsi);
+			operName = M.translate(M.PLMN_CN[imsi.substring(0, 5)] || M.PLMN_CN[imsi.substring(0, 6)] || imsi.substring(0, 5));
+		}
+		var ccPart = (is5ga && Number(nr5g.ca_count) >= 2) ? (' · ' + Number(nr5g.ca_count) + 'CC') : '';
+		this.Q('srv-rat').textContent = ratTxt + ccPart + ' · ' + operName;
 		this.Q('srv-rat').style.color = M.qCol(label);
 		var rsrpEl = this.Q('srv-rsrp');
 		rsrpEl.textContent = '--';
@@ -524,26 +647,36 @@ return view.extend({
 			(sig.sinr != null ? '<span class="mud-tag">SINR ' + sig.sinr.toFixed(1) + '</span>' : '') +
 			(nr5g.ca_summary ? '<span class="mud-tag">' + M.esc(nr5g.ca_summary) + '</span>' : '');
 		var rows = [];
-		var nrCarriers = Array.isArray(nr5g.carriers) ? nr5g.carriers.filter(function(item) { return item && (item.band || item.arfcn != null); }) : [];
-		if (nrCarriers.length > 0) {
+		var nrCarriers = Array.isArray(nr5g.carriers)
+			? nr5g.carriers.filter(function(item) { return item && (item.band || item.arfcn != null); }) : [];
+		if (nrCarriers.length > 0 && hasNr) {
 			nrCarriers.forEach(function(item) {
-				var segs = [ (item.band_name || (item.band ? ('n' + item.band) : 'NR')) ];
+				var segs = [(item.band_name || (item.band ? ('n' + item.band) : 'NR'))];
 				if (item.bw_mhz != null) segs.push(item.bw_mhz + ' MHz');
 				if (item.pci != null) segs.push('PCI ' + item.pci);
 				if (item.arfcn != null) segs.push('ARFCN ' + item.arfcn);
-				rows.push([ 'NR ' + (item.role || '载波'), segs.join(' · ') ]);
+				rows.push(['NR ' + (item.role || '载波'), segs.join(' · ')]);
 			});
 		} else if (hasNr) {
-			rows.push([ 'NR 服务小区', (c.nr.band ? ('n' + c.nr.band) : 'NR') +
+			rows.push(['NR 服务小区', (c.nr.band ? ('n' + c.nr.band) : 'NR') +
 				(c.nr.pci != null ? ' · PCI ' + c.nr.pci : '') +
 				(c.nr.arfcn != null ? ' · ARFCN ' + c.nr.arfcn : '') +
-				(c.nr.bw_mhz ? ' · ' + c.nr.bw_mhz + ' MHz' : '') ]);
+				(c.nr.bw_mhz ? ' · ' + c.nr.bw_mhz + ' MHz' : '')]);
 		}
-		if (hasLte) {
-			rows.push([ hasNr ? 'LTE 锚点' : 'LTE 服务小区', (c.lte.band ? ('B' + c.lte.band) : 'LTE') +
+		if (lteCarriers.length > 1) {
+			lteCarriers.forEach(function(item) {
+				var role = item.role || 'LTE';
+				var segs = [(item.band ? ('B' + item.band) : 'LTE')];
+				if (item.bw_mhz != null) segs.push(item.bw_mhz + ' MHz');
+				if (item.pci != null) segs.push('PCI ' + item.pci);
+				if (item.earfcn != null) segs.push('EARFCN ' + item.earfcn);
+				rows.push([(hasNr && role === 'PCC' ? 'LTE 锚点' : ('LTE ' + role)), segs.join(' · ')]);
+			});
+		} else if (hasLte) {
+			rows.push([hasNr ? 'LTE 锚点' : 'LTE 服务小区', (c.lte.band ? ('B' + c.lte.band) : 'LTE') +
 				(c.lte.pci != null ? ' · PCI ' + c.lte.pci : '') +
 				(c.lte.earfcn != null ? ' · EARFCN ' + c.lte.earfcn : '') +
-				(c.lte.ca ? ' · ' + c.lte.ca : '') ]);
+				(c.lte.ca ? ' · ' + c.lte.ca : '')]);
 		}
 		e.innerHTML = rows.map(function(x) {
 			return '<div class="mud-srvline"><span class="k">' + M.esc(M.translate(x[0])) + '</span><span class="v">' + M.esc(x[1]) + '</span></div>';
@@ -602,15 +735,15 @@ return view.extend({
 			});
 			return;
 		}
-		['volte','vonr'].forEach(function(kind) {
+		['volte', 'vonr'].forEach(function(kind) {
 			var state = l[kind] || {}, known = typeof state.enabled === 'boolean';
 			var text = M.translate(known ? (state.enabled ? '已开启' : '已关闭') : '由原厂 Android / HyperOS 托管');
-			var status = self.Q('lock-'+kind+'-state');
+			var status = self.Q('lock-' + kind + '-state');
 			if (status) status.textContent = text;
 			var box = self._root;
-			if (box) box.querySelectorAll('[data-voice="'+kind+'"]').forEach(function(btn) {
+			if (box) box.querySelectorAll('[data-voice="' + kind + '"]').forEach(function(btn) {
 				btn.style.display = known ? '' : 'none';
-				btn.className = 'mud-btn mud-voice-switch'+(known && state.enabled ? ' on' : '');
+				btn.className = 'mud-btn mud-voice-switch' + (known && state.enabled ? ' on' : '');
 				btn.setAttribute('aria-checked', String(known && state.enabled));
 				btn.setAttribute('aria-label', kind === 'volte' ? 'VoLTE' : 'VoNR');
 				btn.disabled = !!self._applying || !known;
@@ -629,7 +762,11 @@ return view.extend({
 			b.classList.toggle('on', b.getAttribute('data-mode') === (l.mode && l.mode.label));
 		});
 		var eb = this.Q('lock-endc');
-		if (eb) { eb.className = 'mud-btn' + (l.endc === '1' ? ' on' : ''); eb.textContent = 'EN-DC'; }
+		if (eb) {
+			var endcOn = l.endc === '1';
+			eb.className = 'mud-btn' + (endcOn ? ' on' : '');
+			eb.textContent = endcOn ? 'EN-DC ✓' : 'EN-DC';
+		}
 		var ab = this.Q('lock-auto-apply'), autoApply = l.auto_apply !== 0;
 		if (ab) { ab.className = 'mud-btn' + (autoApply ? ' on' : ''); ab.textContent = M.translate(autoApply ? '开机自动应用 ✓' : '开机自动应用'); }
 
@@ -638,15 +775,15 @@ return view.extend({
 		if (lc) {
 			var cells = Array.isArray(l.cells) ? l.cells : [];
 			lc.innerHTML = cells.length
-				? '<div class="mud-note" style="margin:0 0 6px;color:var(--brand,var(--primary,#2f7bf6));font-weight:600">当前已锁定小区（QMI 实测生效中）</div>' +
-					'<table class="mud-table" style="margin-bottom:8px"><thead><tr><th>制式/频段</th><th>频点</th><th>PCI</th><th></th></tr></thead><tbody>' +
+				? '<div class="mud-note" style="margin:0 0 6px;color:var(--brand,var(--primary,#2f7bf6));font-weight:600">' + M.esc(M.translate('当前已锁定小区（QMI 实测生效中）')) + '</div>' +
+					'<table class="mud-table" style="margin-bottom:8px"><thead><tr><th>' + M.esc(M.translate('制式/频段')) + '</th><th>' + M.esc(M.translate('频点')) + '</th><th>PCI</th><th></th></tr></thead><tbody>' +
 					cells.map(function(k) {
 						var parts = String(k).split(':'), rat = parts[0], fp = (parts[1] || '').split(',');
-						var btag = inferBand(rat, fp[0]);
+						var btag = fp[3] ? fp[3] : inferBand(rat, fp[0]);
 						var ratLabel = (rat === 'nr' ? '5G NR' : '4G LTE') + (btag ? ' · ' + btag : '');
 						return '<tr><td>' + M.esc(ratLabel) + '</td><td>' + M.esc(fp[0] || '?') + '</td>' +
-							'<td>' + M.esc((fp[1] === 'any' || fp[1] === '') ? '仅锁频点' : (fp[1] || '?')) + '</td>' +
-							'<td><button type="button" class="mud-lockbtn on" data-unlock="' + M.esc(rat) + '">解锁 ' + (rat === 'nr' ? 'NR' : 'LTE') + '</button></td></tr>';
+							'<td>' + M.esc((fp[1] === 'any' || fp[1] === '') ? M.translate('仅锁频点') : (fp[1] || '?')) + '</td>' +
+							'<td><button type="button" class="mud-lockbtn on" data-unlock="' + M.esc(rat) + '">' + M.esc(M.translate('解锁')) + ' ' + (rat === 'nr' ? 'NR' : 'LTE') + '</button></td></tr>';
 					}).join('') + '</tbody></table>'
 				: '';
 		}
@@ -654,7 +791,7 @@ return view.extend({
 		if (nb2 && self.lastCell) nb2.innerHTML = M.neighborRows(self.neighborCell || self.lastCell, l.cells || []);
 
 		var caps = l.caps || {};
-		[ 'nr', 'lte' ].forEach(function(rat) {
+		['nr', 'lte'].forEach(function(rat) {
 			var rawCaps = (l.write_caps || caps)[rat] || '';
 			var capList = /^[1-9][0-9]*(,[1-9][0-9]*)*$/.test(rawCaps) ? rawCaps.split(',').map(Number) : [];
 			self.Q('lock-' + rat + '-apply').disabled = !capList.length;

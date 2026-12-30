@@ -57,12 +57,24 @@ func qmiModemSoftReset() error {
 // ---------- QMI UIM: Card Status, PIN/PUK Management & Per-Slot Power ----------
 
 type qmiUimSlotStatus struct {
-	Present    bool
-	Powered    bool
-	State      string // ABSENT, READY, SIM PIN, SIM PUK, PERM_BLOCKED, DETECTED, ERROR
-	PinEnabled *bool
-	PinRetries int
-	PukRetries int
+	Present     bool
+	Powered     bool
+	State       string // ABSENT, READY, SIM PIN, SIM PUK, PERM_BLOCKED, DETECTED, POWER_DOWN, ERROR
+	PinEnabled  *bool
+	PinRetries  int
+	PukRetries  int
+	SessionType uint8
+	HasSession  bool
+}
+
+var (
+	qmiUimCache   [2]qmiUimSlotStatus
+	qmiUimCacheAt time.Time
+	qmiUimCacheOK bool
+)
+
+func invalidateQmiUimStatusCache() {
+	qmiUimCacheOK = false
 }
 
 func parseQmiUimCardStatus(resp *qmiMessage) [2]qmiUimSlotStatus {
@@ -81,6 +93,9 @@ func parseQmiUimCardStatus(resp *qmiMessage) [2]qmiUimSlotStatus {
 	if !ok || len(raw) < 9 {
 		return out
 	}
+	// QMI_UIM_GET_CARD_STATUS TLV 0x10:
+	//   index_gw_pri = [card_index (lo byte), app_index (hi byte)]
+	//   index_gw_sec = [card_index (lo byte), app_index (hi byte)]
 	gwPri := binary.LittleEndian.Uint16(raw[0:2])
 	gwSec := binary.LittleEndian.Uint16(raw[4:6])
 	cardCount := int(raw[8])
@@ -113,12 +128,17 @@ func parseQmiUimCardStatus(resp *qmiMessage) [2]qmiUimSlotStatus {
 			slotSt.State = "ABSENT"
 		}
 
-		// Pick preferred GW app for this card
+		// Pick preferred GW app & session type for this card across both gwPri and gwSec
+		// (e.g. single-SIM in slot 2 may be provisioned as Primary GW).
 		targetApp := -1
-		if ci == 0 && gwPri != 0xffff && int(gwPri>>8) == ci {
-			targetApp = int(gwPri & 0xff)
-		} else if ci == 1 && gwSec != 0xffff && int(gwSec>>8) == ci {
-			targetApp = int(gwSec & 0xff)
+		if gwPri != 0xffff && int(gwPri&0xff) == ci {
+			targetApp = int(gwPri >> 8)
+			slotSt.SessionType = 0x00 // Primary GW
+			slotSt.HasSession = true
+		} else if gwSec != 0xffff && int(gwSec&0xff) == ci {
+			targetApp = int(gwSec >> 8)
+			slotSt.SessionType = 0x02 // Secondary GW
+			slotSt.HasSession = true
 		}
 
 		for ai := 0; ai < appCount && pos+7 <= len(raw); ai++ {
@@ -195,7 +215,26 @@ func queryQmiUimCardStatus() ([2]qmiUimSlotStatus, error) {
 	if err != nil {
 		return [2]qmiUimSlotStatus{}, err
 	}
-	return parseQmiUimCardStatus(resp), nil
+	st := parseQmiUimCardStatus(resp)
+	qmiUimCache = st
+	qmiUimCacheAt = time.Now()
+	qmiUimCacheOK = true
+	return st, nil
+}
+
+func queryQmiUimCardStatusCached(ttl time.Duration) ([2]qmiUimSlotStatus, bool) {
+	qmiOpMu.Lock()
+	if qmiUimCacheOK && time.Since(qmiUimCacheAt) < ttl {
+		st := qmiUimCache
+		qmiOpMu.Unlock()
+		return st, true
+	}
+	qmiOpMu.Unlock()
+	st, err := queryQmiUimCardStatus()
+	if err != nil {
+		return [2]qmiUimSlotStatus{}, false
+	}
+	return st, true
 }
 
 func uimSessionForSlot(slot int) uint8 {
@@ -203,6 +242,21 @@ func uimSessionForSlot(slot int) uint8 {
 		return 0x02 // Secondary GW
 	}
 	return 0x00 // Primary GW
+}
+
+func resolveUimSessionLocked(uim *qmiClient, slot int) uint8 {
+	if slot >= 0 && slot < 2 {
+		if resp, err := uim.call(&qmiMessage{ID: uimMsgGetCardStatus}, 2*time.Second); err == nil {
+			st := parseQmiUimCardStatus(resp)
+			qmiUimCache = st
+			qmiUimCacheAt = time.Now()
+			qmiUimCacheOK = true
+			if st[slot].HasSession {
+				return st[slot].SessionType
+			}
+		}
+	}
+	return uimSessionForSlot(slot)
 }
 
 func parseUimPinRetriesError(resp *qmiMessage, err error) error {
@@ -238,14 +292,16 @@ func qmiUimVerifyPin(slot int, pin string) error {
 	}
 	defer uim.close()
 
+	sess := resolveUimSessionLocked(uim, slot)
 	body := make([]byte, 2+len(pin))
 	body[0] = 0x01 // PIN1
 	body[1] = uint8(len(pin))
 	copy(body[2:], pin)
 	req := (&qmiMessage{ID: uimMsgVerifyPin}).
-		with(0x01, []byte{uimSessionForSlot(slot), 0x00}).
+		with(0x01, []byte{sess, 0x00}).
 		with(0x02, body)
 	resp, err := uim.call(req, 5*time.Second)
+	invalidateQmiUimStatusCache()
 	if err != nil {
 		return parseUimPinRetriesError(resp, err)
 	}
@@ -265,6 +321,7 @@ func qmiUimSetPinProtection(slot int, enable bool, pin string) error {
 	}
 	defer uim.close()
 
+	sess := resolveUimSessionLocked(uim, slot)
 	op := uint8(0x00)
 	if enable {
 		op = 0x01
@@ -275,9 +332,10 @@ func qmiUimSetPinProtection(slot int, enable bool, pin string) error {
 	body[2] = uint8(len(pin))
 	copy(body[3:], pin)
 	req := (&qmiMessage{ID: uimMsgSetPinProtection}).
-		with(0x01, []byte{uimSessionForSlot(slot), 0x00}).
+		with(0x01, []byte{sess, 0x00}).
 		with(0x02, body)
 	resp, err := uim.call(req, 5*time.Second)
+	invalidateQmiUimStatusCache()
 	if err != nil && !isQmiNoEffect(err) {
 		return parseUimPinRetriesError(resp, err)
 	}
@@ -297,6 +355,7 @@ func qmiUimChangePin(slot int, oldPin, newPin string) error {
 	}
 	defer uim.close()
 
+	sess := resolveUimSessionLocked(uim, slot)
 	body := make([]byte, 3+len(oldPin)+len(newPin))
 	body[0] = 0x01 // PIN1
 	body[1] = uint8(len(oldPin))
@@ -305,9 +364,10 @@ func qmiUimChangePin(slot int, oldPin, newPin string) error {
 	body[off] = uint8(len(newPin))
 	copy(body[off+1:], newPin)
 	req := (&qmiMessage{ID: uimMsgChangePin}).
-		with(0x01, []byte{uimSessionForSlot(slot), 0x00}).
+		with(0x01, []byte{sess, 0x00}).
 		with(0x02, body)
 	resp, err := uim.call(req, 5*time.Second)
+	invalidateQmiUimStatusCache()
 	if err != nil {
 		return parseUimPinRetriesError(resp, err)
 	}
@@ -327,6 +387,7 @@ func qmiUimUnblockPin(slot int, puk, newPin string) error {
 	}
 	defer uim.close()
 
+	sess := resolveUimSessionLocked(uim, slot)
 	body := make([]byte, 3+len(puk)+len(newPin))
 	body[0] = 0x01 // PIN1
 	body[1] = uint8(len(puk))
@@ -335,9 +396,10 @@ func qmiUimUnblockPin(slot int, puk, newPin string) error {
 	body[off] = uint8(len(newPin))
 	copy(body[off+1:], newPin)
 	req := (&qmiMessage{ID: uimMsgUnblockPin}).
-		with(0x01, []byte{uimSessionForSlot(slot), 0x00}).
+		with(0x01, []byte{sess, 0x00}).
 		with(0x02, body)
 	resp, err := uim.call(req, 5*time.Second)
+	invalidateQmiUimStatusCache()
 	if err != nil {
 		return parseUimPinRetriesError(resp, err)
 	}
@@ -360,6 +422,7 @@ func qmiUimSetSlotPower(slot int, up bool) error {
 	}
 	physSlot := uint8(slot + 1) // 1 = SIM1, 2 = SIM2
 	_, err = uim.call((&qmiMessage{ID: msgID}).with(0x01, []byte{physSlot}), 5*time.Second)
+	invalidateQmiUimStatusCache()
 	if err != nil && isQmiNoEffect(err) {
 		return nil
 	}
@@ -427,6 +490,11 @@ func encodeGsm7Bit(s string) ([]byte, int, bool) {
 		if bitOff > 1 && byteIdx+1 < outLen {
 			out[byteIdx+1] |= (v & 0x7f) >> (8 - bitOff)
 		}
+	}
+	// 3GPP TS 23.038 §6.1.2.1: when septets%8 == 7, pad the 7 spare MSBs of the
+	// last octet with CR (0x0D) so receivers do not decode a spurious trailing '@'.
+	if len(septets) > 0 && len(septets)%8 == 7 {
+		out[outLen-1] |= 0x0d << 1
 	}
 	return out, len(septets), true
 }
