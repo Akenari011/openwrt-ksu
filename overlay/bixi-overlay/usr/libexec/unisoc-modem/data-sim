@@ -1,0 +1,88 @@
+#!/bin/sh
+# bixi thin adapter for /usr/libexec/unisoc-modem/data-sim.
+# Reuses lock-jobs.sh for async start/status/worker lifecycle expected by sim.js.
+export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/sbin"
+LIB=${MU300_DASH_BIN:-/usr/libexec/unisoc-modem}
+RUNDIR=${MU300_DATA_SIM_RUN:-/tmp/unisoc-data-sim}
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+qs() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g' | tr -d '\r\n')"
+    else
+        printf 'null'
+    fi
+}
+
+validate_apply() {
+    case "$1" in
+        data) ;;
+        *) echo invalid_sim >&2; return 1 ;;
+    esac
+    case "$2" in
+        0|1) return 0 ;;
+        radio-0-0|radio-0-1) return 0 ;;
+        radio-1-0|radio-1-1)
+            [ "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)" = 2 ] || { echo dual_sim_unavailable >&2; return 1; }
+            return 0
+            ;;
+        *) echo invalid_sim >&2; return 1 ;;
+    esac
+}
+
+. "$LIB/lock-jobs.sh"
+
+case "${1:-}" in
+    get)
+        saved=$(uci -q get unisoc_modem.main.data_sim 2>/dev/null); [ "$saved" = 1 ] || saved=0
+        slots=$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null); [ "$slots" = 2 ] || slots=1
+        actual=$(cat /run/mu300-data-sim-actual 2>/dev/null)
+        resp=$("$BRIDGE_CALL" '{"action":"dmail_info"}' 8000 2>/dev/null) || resp=""
+        dm_slot=$(printf '%s' "$resp" | jsonfilter -e '@.active_slot' 2>/dev/null)
+        case "$dm_slot" in 0|1) actual=$dm_slot ;; esac
+        case "$actual" in 0|1) ;; *) actual=$saved ;; esac
+        ready=false
+        if printf '%s' "$resp" | jsonfilter -e '@.available' 2>/dev/null | grep -q '^true$'; then
+            ready=true
+        fi
+        printf '{"ok":1,"ready":%s,"slots":%s,"saved_sim":%s,"actual_sim":%s}\n' "$ready" "$slots" "$saved" "$actual"
+        ;;
+    start) job_start data "${2:-}" ;;
+    status) job_status "${2:-}" ;;
+    worker) job_worker "$2" "$3" "$4" ;;
+    apply)
+        validate_apply "$2" "$3" || exit 1
+        case "$3" in
+            radio-[01]-[01])
+                value=${3#radio-}
+                rslot=${value%-*}
+                ron=${value##*-}
+                on_json=false
+                [ "$ron" = 1 ] && on_json=true
+                out=$("$BRIDGE_CALL" "{\"action\":\"radio_set\",\"slot\":$rslot,\"on\":$on_json}" 20000 2>/dev/null) || {
+                    err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+                    echo "${err:-radio_set failed}" >&2
+                    exit 1
+                }
+                ubus -t 3 call mu300.modem collect "{\"slot\":\"$rslot\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+                printf '{"ok":1,"slot":%s,"radio":%s}\n' "$rslot" "$ron"
+                exit 0
+                ;;
+        esac
+        slot="$3"
+        out=$("$BRIDGE_CALL" "{\"action\":\"data_sim_set\",\"slot\":$slot}" 20000 2>/dev/null) || {
+            err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+            echo "${err:-data_sim_set failed}" >&2
+            exit 1
+        }
+        uci set unisoc_modem.main.data_sim="$slot" 2>/dev/null && uci commit unisoc_modem 2>/dev/null || true
+        mkdir -p /run 2>/dev/null || true
+        printf '%s\n' "$slot" > /run/mu300-data-sim-actual.tmp && mv -f /run/mu300-data-sim-actual.tmp /run/mu300-data-sim-actual
+        ubus -t 3 call mu300.modem collect "{\"slot\":\"$slot\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        printf '{"ok":1,"slot":%s}\n' "$slot"
+        ;;
+    *)
+        echo "usage: $0 get | start <0|1|radio-0-0|radio-0-1> | status <id> | apply data <0|1|radio-*>" >&2
+        exit 2
+        ;;
+esac

@@ -1,0 +1,7 @@
+{
+  "unisoc-network-performance": {
+    "description": "TCP congestion control and 5G-A/Wi-Fi 7 hardware multi-core acceleration settings",
+    "read": { "ubus": { "unisoc-network-performance": ["get", "get_offload", "get_accel"] } },
+    "write": { "ubus": { "unisoc-network-performance": ["apply", "apply_offload", "apply_accel"] } }
+  }
+}

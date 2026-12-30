@@ -1,0 +1,48 @@
+#!/bin/sh
+# Thin POSIX sh adapter: container rpcd -> host bridge (no container Python required).
+set -u
+BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+method=${1:-}
+
+if [ "$method" = "list" ]; then
+    echo '{"start":{"job":"String","slot":"String","action":"String","transport":"String","eid":"String","iccid":"String","nickname":"String","activation":"String","confirmation":"String","confirm":"String","aid":"String","sequences":"Array","remove":"Boolean","scan_se":"Boolean"},"status":{"job":"String"},"current":{},"answer":{"job":"String","accept":"Boolean"},"cancel":{"job":"String"}}'
+    exit 0
+fi
+
+case "$method" in
+    start|status|current|answer|cancel) ;;
+    *) echo '{"ok":0,"error":"invalid_request"}'; exit 0 ;;
+esac
+[ -x "$BRIDGE" ] || { echo '{"ok":0,"error":"modem_unavailable"}'; exit 0; }
+
+input=$(cat 2>/dev/null)
+req=$(printf '%s' "$input" | BIXI_EUICC_METHOD="$method" /usr/bin/ucode -e '
+    import * as fs from "fs";
+    let m = getenv("BIXI_EUICC_METHOD");
+    let raw = fs.stdin.read(8193) || "";
+    if (length(raw) > 8192) exit(2);
+    let obj = null;
+    try { obj = json(raw); } catch (e) {}
+    if (type(obj) != "object") exit(2);
+    let out = { action: "euicc_job_" + m };
+    if (m == "start") {
+        let keys = ["job", "slot", "transport", "eid", "iccid", "nickname", "activation", "confirmation", "confirm", "aid", "sequences", "remove", "scan_se"];
+        for (let k in keys) {
+            if (obj[k] !== null) out[k] = obj[k];
+        }
+        out.op = obj.action;
+    } else if (m == "status" || m == "cancel") {
+        if (type(obj.job) != "string") exit(2);
+        out.job = obj.job;
+    } else if (m == "answer") {
+        if (type(obj.job) != "string" || type(obj.accept) != "bool") exit(2);
+        out.job = obj.job;
+        out.accept = obj.accept;
+    } else if (m == "current") {
+        // No payload fields required.
+    }
+    print(sprintf("%J", out));
+' 2>/dev/null) || { echo '{"ok":0,"error":"invalid_request"}'; exit 0; }
+
+"$BRIDGE" "$req" 15000 || true
+exit 0

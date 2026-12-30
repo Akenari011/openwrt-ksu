@@ -1,0 +1,30 @@
+#!/bin/sh
+# Panel adapter for bixi host nftables TTL bridge.
+set -u
+export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+case "${1:-get}" in
+    get)
+        exec "$BRIDGE_CALL" '{"action":"ttl_get"}' 15000
+        ;;
+    set)
+        val=${2:-}
+        case "$val" in
+            off) ;;
+            ''|0*|*[!0-9]*) printf '{"ok":0,"error":"TTL 无效"}\n'; exit 0 ;;
+            *)
+                [ "${#val}" -le 3 ] && [ "$val" -ge 1 ] && [ "$val" -le 255 ] || {
+                    printf '{"ok":0,"error":"TTL 无效"}\n'
+                    exit 0
+                }
+                ;;
+        esac
+        "$BRIDGE_CALL" "{\"action\":\"ttl_set\",\"value\":\"$val\"}" 15000 || true
+        exit 0
+        ;;
+    *)
+        printf '{"ok":0,"error":"Unknown TTL operation"}\n'
+        exit 2
+        ;;
+esac

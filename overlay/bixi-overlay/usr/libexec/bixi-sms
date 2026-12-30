@@ -1,0 +1,194 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: MIT
+// bixi-sms: mu300-sms compatible adapter backed by /run/bixi-owrt/bridge.sock (org.dmail).
+// Contract verified against openwrt/luci-app-mu300/root/usr/libexec/rpcd/mu300dash:
+//   bixi-sms list [page]
+//   bixi-sms show <id>
+//   bixi-sms send <num> <text>
+//   bixi-sms delete <id|all> [--sim]
+//   bixi-sms sync
+'use strict';
+
+import * as fs from 'fs';
+import * as socket from 'socket';
+
+const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
+const SIM_SLOT = (getenv('MU300_SIM_SLOT') == '1') ? 1 : 0;
+const POOL_DIR = getenv('MU300_SMS_POOL') || (SIM_SLOT == 1 ? '/etc/mu300/sms/sim1' : '/etc/mu300/sms');
+const MAX_RESP_BYTES = 524288;
+
+function die(msg) {
+    warn(msg + '\n');
+    exit(1);
+}
+
+function mkdir_p(path) {
+    if (!path || path == '/' || fs.stat(path)) return;
+    let parent = fs.dirname(path);
+    if (parent && parent != path) mkdir_p(parent);
+    fs.mkdir(path, 493 /* 0755 */);
+}
+
+function write_atomic(path, content) {
+    let tmp = path + '.part';
+    if (fs.writefile(tmp, content)) {
+        fs.rename(tmp, path);
+        return true;
+    }
+    return false;
+}
+
+function pad_right(s, width) {
+    let str = '' + (s == null ? '' : s);
+    str = replace(str, /[\r\n\t]+/g, ' ');
+    if (length(str) > width) return substr(str, 0, width);
+    while (length(str) < width) str += ' ';
+    return str;
+}
+
+function pad_left_num(n, width) {
+    let str = sprintf('%d', int(n));
+    while (length(str) < width) str = ' ' + str;
+    return str;
+}
+
+function bridge_call(req_obj, timeout_ms) {
+    let tmo = timeout_ms || 18000;
+    let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, tmo);
+    if (!peer) return { ok: false, error: 'bridge socket unavailable' };
+    let wire = sprintf('%J\n', req_obj);
+    if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
+        peer.close();
+        return { ok: false, error: 'bridge send failed' };
+    }
+    let buf = '';
+    while (length(buf) < MAX_RESP_BYTES) {
+        let chunk = peer.recv(16384);
+        if (chunk == null || !length(chunk)) break;
+        buf += chunk;
+        let nl = index(buf, '\n');
+        if (nl >= 0) {
+            buf = substr(buf, 0, nl);
+            break;
+        }
+    }
+    peer.close();
+    buf = trim(buf);
+    if (!length(buf)) return { ok: false, error: 'empty bridge response' };
+    try {
+        return json(buf);
+    } catch (e) {
+        return { ok: false, error: 'invalid bridge JSON' };
+    }
+}
+
+function mirror_to_pool(messages, max_id) {
+    let msg_dir = POOL_DIR + '/msg';
+    mkdir_p(msg_dir);
+    let next_file = POOL_DIR + '/next_id';
+    let cur_next = int(trim(fs.readfile(next_file) || '0'));
+    let new_next = cur_next;
+    let written = 0;
+    for (let m in messages || []) {
+        if (!m || m.dir != 'in') continue;
+        let id = int(m.id);
+        if (id <= 0) continue;
+        let path = msg_dir + '/' + sprintf('%06d', id);
+        if (!fs.stat(path)) {
+            let peer = replace('' + (m.peer || ''), /[\r\n]+/g, '');
+            let scts = replace('' + (m.time_iso || ''), /[\r\n]+/g, '');
+            let rec = int(m.time || time());
+            let body = '' + (m.text || '');
+            // sms-forward scans pool msg files for exact dir: mt (mobile-terminated).
+            let content = 'dir: mt\n'
+                + 'from: ' + peer + '\n'
+                + 'received: ' + sprintf('%d', rec) + '\n'
+                + 'scts: ' + scts + '\n'
+                + 'source: stored-live\n'
+                + 'coding: utf8\n'
+                + '\n'
+                + body + '\n';
+            if (write_atomic(path, content)) written++;
+        }
+        if (id > new_next) new_next = id;
+    }
+    if (int(max_id || 0) > new_next) new_next = int(max_id);
+    if (new_next > cur_next || !fs.stat(next_file)) {
+        write_atomic(next_file, sprintf('%d\n', new_next));
+    }
+    return written;
+}
+
+function cmd_list(raw_page) {
+    let page = raw_page ? int(raw_page) : 1;
+    if (!page || page < 1) page = 1;
+    let resp = bridge_call({ action: 'sms_list', slot: SIM_SLOT, page: page }, 10000);
+    if (!resp || !resp.ok) die(resp?.error || 'sms_list failed');
+    printf('pool: %d message(s), %d unread - page %d/%d (10 per page)\n',
+        int(resp.total || 0), int(resp.unread || 0), int(resp.page || 1), int(resp.pages || 1));
+    for (let m in resp.msgs || []) {
+        // Exact column layout for rpcd/mu300dash m_sms_list awk parser:
+        // 1..7 id, 9..15 status, 17..19 dir, 21..38 peer, 40..64 iso25, 66.. preview
+        let id_col = pad_left_num(m.id, 7);
+        let st_col = pad_right(m.status || 'read', 7);
+        let dir_col = pad_right(m.dir || 'in', 3);
+        let peer_col = pad_right(m.peer || '', 18);
+        let tm_col = pad_right(m.time_iso || '1970-01-01 00:00:00+00:00', 25);
+        let prev = replace('' + (m.preview || ''), /[\r\n\t]+/g, ' ');
+        printf('%s %s %s %s %s %s\n', id_col, st_col, dir_col, peer_col, tm_col, prev);
+    }
+}
+
+function cmd_show(raw_id) {
+    if (!raw_id || !match('' + raw_id, /^[0-9]+$/)) die('bad id');
+    let resp = bridge_call({ action: 'sms_show', slot: SIM_SLOT, id: int(raw_id) }, 10000);
+    if (!resp || !resp.ok || !resp.msg) die(resp?.error || 'sms_show failed');
+    let m = resp.msg;
+    printf('ID: %d\n', int(m.id));
+    printf('Direction: %s\n', m.dir == 'out' ? 'OUT' : 'IN');
+    printf('Status: %s\n', m.status || '');
+    printf('%s: %s\n', m.dir == 'out' ? 'To' : 'From', m.peer || '');
+    printf('Time: %s\n', m.time_iso || '');
+    printf('\n%s\n', m.text || '');
+}
+
+function cmd_send(num, text) {
+    if (!num || !text) die('usage: bixi-sms send <num> <text>');
+    let resp = bridge_call({ action: 'sms_send', slot: SIM_SLOT, num: '' + num, text: '' + text }, 25000);
+    if (!resp || !resp.ok) die(resp?.error || 'sms_send failed');
+    printf('%s\n', resp.reply || 'queued');
+}
+
+function cmd_delete(raw_id) {
+    if (!raw_id) die('bad id');
+    let id_val = (raw_id == 'all') ? 'all' : (match('' + raw_id, /^[0-9]+$/) ? int(raw_id) : null);
+    if (id_val == null) die('bad id');
+    let resp = bridge_call({ action: 'sms_delete', slot: SIM_SLOT, id: id_val }, 25000);
+    if (!resp || !resp.ok) die(resp?.error || 'sms_delete failed');
+    if (id_val == 'all') {
+        let msg_dir = POOL_DIR + '/msg';
+        for (let name in fs.lsdir(msg_dir) || []) {
+            if (match(name, /^[0-9]+$/)) fs.unlink(msg_dir + '/' + name);
+        }
+    } else {
+        let p = POOL_DIR + '/msg/' + sprintf('%06d', id_val);
+        if (fs.stat(p)) fs.unlink(p);
+    }
+    printf('deleted %d\n', int(resp.deleted || 0));
+}
+
+function cmd_sync() {
+    let cur_next = int(trim(fs.readfile(POOL_DIR + '/next_id') || '0'));
+    let resp = bridge_call({ action: 'sms_sync', slot: SIM_SLOT, after_id: cur_next }, 15000);
+    if (!resp || !resp.ok) die(resp?.error || 'sms_sync failed');
+    let written = mirror_to_pool(resp.messages || [], resp.max_id || 0);
+    printf('synced %d new message(s), total=%d\n', written, int(resp.total || 0));
+}
+
+let cmd = ARGV[0] || '';
+if (cmd == 'list') cmd_list(ARGV[1]);
+else if (cmd == 'show') cmd_show(ARGV[1]);
+else if (cmd == 'send') cmd_send(ARGV[1], ARGV[2]);
+else if (cmd == 'delete') cmd_delete(ARGV[1]);
+else if (cmd == 'sync') cmd_sync();
+else die('usage: bixi-sms {list [page]|show <id>|send <num> <text>|delete <id|all> [--sim]|sync}');

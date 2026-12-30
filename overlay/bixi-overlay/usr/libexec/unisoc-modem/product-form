@@ -1,0 +1,4 @@
+#!/bin/sh
+# bixi stub for /usr/libexec/unisoc-modem/product-form (ZTE U30Pro/F50Pro/V50 multi-eSIM topology).
+# Xiaomi MIX Flip 2 has a fixed dual physical/removable slot layout; returning supported:false cleanly hides the widget.
+printf '{"ok":1,"supported":false}\n'

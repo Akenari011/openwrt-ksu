@@ -1,0 +1,71 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: MIT
+// Minimal Unix-domain JSON-RPC client for /run/bixi-owrt/bridge.sock.
+// Usage: bixi-bridge-call '<json-request>' [timeout-ms]
+'use strict';
+
+import * as fs from 'fs';
+import * as socket from 'socket';
+
+const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
+const MAX_RESP_BYTES = 524288;
+
+let raw_req = ARGV[0];
+if (!raw_req) {
+    raw_req = trim(fs.readfile('/dev/stdin') || '');
+}
+if (!raw_req) {
+    print('{"ok":false,"error":"empty request"}\n');
+    exit(2);
+}
+
+let parsed_req;
+try {
+    parsed_req = json(raw_req);
+} catch (e) {
+    print('{"ok":false,"error":"invalid request JSON"}\n');
+    exit(2);
+}
+
+let timeout_ms = ARGV[1] ? int(ARGV[1]) : 18000;
+if (!timeout_ms || timeout_ms < 500) timeout_ms = 18000;
+
+let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, timeout_ms);
+if (!peer) {
+    print('{"ok":false,"error":"bridge socket unavailable"}\n');
+    exit(1);
+}
+
+let wire = sprintf('%J\n', parsed_req);
+if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
+    peer.close();
+    print('{"ok":false,"error":"bridge send failed"}\n');
+    exit(1);
+}
+
+let buf = '';
+while (length(buf) < MAX_RESP_BYTES) {
+    let chunk = peer.recv(16384);
+    if (chunk == null || !length(chunk)) break;
+    buf += chunk;
+    let nl = index(buf, '\n');
+    if (nl >= 0) {
+        buf = substr(buf, 0, nl);
+        break;
+    }
+}
+peer.close();
+
+buf = trim(buf);
+if (!length(buf)) {
+    print('{"ok":false,"error":"empty bridge response"}\n');
+    exit(1);
+}
+
+print(buf + '\n');
+try {
+    let resp = json(buf);
+    exit(resp && resp.ok ? 0 : 1);
+} catch (e) {
+    exit(1);
+}

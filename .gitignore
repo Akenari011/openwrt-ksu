@@ -1,0 +1,6 @@
+.stage_overlay/
+dist/
+module/bin/
+module/assets/
+*.zip
+*.log

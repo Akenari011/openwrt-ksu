@@ -1,0 +1,3 @@
+#!/bin/sh
+# bixi stub for /opt/mu300/bin/mu300-v50-sim (ZTE V50 card mux).
+printf '{"ok":1,"supported":false}\n'

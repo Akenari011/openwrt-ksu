@@ -1,0 +1,98 @@
+#!/bin/sh
+# Lightweight PID 1 supervisor for containerized OpenWrt 25.12 on MIX Flip 2.
+# Bypasses bare-metal preinit/procd coldplug so ubusd, rpcd, uhttpd, and
+# bixi/mu300 daemons start in <1s without CAP_NET_ADMIN or CAP_SYS_ADMIN.
+set -u
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+
+mkdir -p /tmp /var/run/ubus /var/lock /var/state \
+    /tmp/unisoc-modem /tmp/unisoc-modem/sim1 \
+    /run/mu300-registration /run/unisoc-modem-equipment \
+    /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/unisoc-modem/forward
+chmod 1777 /tmp
+chown ubus:ubus /var/run/ubus 2>/dev/null || true
+rm -f /var/run/ubus/ubus.sock /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
+ln -sf /run/bixi-hotspot/dnsmasq.leases /tmp/dhcp.leases
+
+STOP=0
+PIDS=''
+cleanup() {
+    STOP=1
+    for p in $PIDS; do
+        kill "$p" 2>/dev/null || true
+    done
+    killall -TERM uhttpd rpcd ubusd ucode 2>/dev/null || true
+    exit 0
+}
+trap cleanup TERM INT HUP
+
+supervise() {
+    name=$1; shift
+    (
+        while [ "$STOP" = 0 ]; do
+            "$@" >/dev/null 2>&1 || true
+            [ "$STOP" = 0 ] || break
+            sleep 2
+        done
+    ) &
+    PIDS="$PIDS $!"
+}
+
+# 1. Start ubusd and wait for ubus socket.
+/sbin/ubusd -s /var/run/ubus/ubus.sock &
+PIDS="$PIDS $!"
+i=0
+while [ ! -S /var/run/ubus/ubus.sock ] && [ "$i" -lt 50 ]; do
+    i=$((i + 1))
+    sleep 0.1
+done
+if [ ! -S /var/run/ubus/ubus.sock ]; then
+    echo 'bixi-container-init: ubusd socket did not appear' >&2
+    exit 1
+fi
+
+# 2. Start rpcd (LuCI RPC + ucode plugins).
+supervise rpcd /sbin/rpcd -s /var/run/ubus/ubus.sock -t 30
+sleep 0.3
+
+# 3. Start bixi-modemd (QMI/dmail/hotspot ubus bridge).
+if [ -x /usr/libexec/bixi-modemd ]; then
+    supervise bixi-modemd /usr/bin/ucode /usr/libexec/bixi-modemd
+fi
+
+# 4. Start battery-history, traffic, and sms-forward daemons.
+if [ -x /usr/libexec/unisoc-modem/battery-history ]; then
+    UNISOC_BATTERY_BOARD=bixi /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history probe >/dev/null 2>&1 && \
+        supervise battery-history /usr/bin/env UNISOC_BATTERY_BOARD=bixi /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history || true
+fi
+if [ -x /usr/libexec/unisoc-modem/traffic ]; then
+    supervise traffic /usr/bin/env MU300_TRAFFIC_DEVICES='["rmnet_data0","rmnet_data1"]' /usr/bin/ucode -g 1000 /usr/libexec/unisoc-modem/traffic
+fi
+if [ -x /usr/libexec/unisoc-modem/sms-forward ]; then
+    supervise sms-forward /usr/libexec/unisoc-modem/sms-forward run
+fi
+
+# 5. Run uhttpd in foreground on 127.0.0.1:80 (never bind 0.0.0.0 or [::]).
+# Optional controlled hotspot LAN binding when BIXI_OWRT_LISTEN_LAN=1 and 10.42.0.1 is present.
+UHTTPD_LISTEN="-p 127.0.0.1:80"
+if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
+    has_lan_ip=0
+    if command -v ip >/dev/null 2>&1; then
+        if ip -4 -o addr show 2>/dev/null | grep -qE '^[0-9]+:[[:space:]]+(wlan|ap|uap)[^[:space:]]*[[:space:]]+inet 10\.42\.0\.1/'; then
+            has_lan_ip=1
+        fi
+    elif [ -r /proc/net/fib_trie ]; then
+        if awk '/^Local:/{in_local=1; next} /^[A-Za-z]/{in_local=0} in_local && /\|-- 10\.42\.0\.1[[:space:]]*$/{hit=1; next} hit && /\/32 host LOCAL/{found=1; exit 0} {hit=0} END{exit(found?0:1)}' /proc/net/fib_trie 2>/dev/null; then
+            has_lan_ip=1
+        fi
+    fi
+    if [ "$has_lan_ip" = "1" ]; then
+        UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:80"
+    fi
+fi
+# shellcheck disable=SC2086
+exec /usr/sbin/uhttpd -f -h /www -r bixi-openwrt -x /cgi-bin -u /ubus \
+    -t 60 -T 30 -k 20 -A 1 -n 3 -N 100 \
+    $UHTTPD_LISTEN

@@ -1,0 +1,35 @@
+name: Build & Test OpenWrt KSU Module
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build module ZIP & run all checks
+        run: |
+          chmod +x build_module.sh
+          ./build_module.sh
+
+      - name: Upload module ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openwrt-ksu-module
+          path: dist/openwrt-ksu-*.zip
+          if-no-files-found: error

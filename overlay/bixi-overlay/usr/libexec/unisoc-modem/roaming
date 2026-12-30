@@ -1,0 +1,60 @@
+#!/usr/bin/ucode
+// Self-contained per-SIM data roaming policy for bixi container (no /opt/mu300/lib/roaming.uc dependency).
+import * as fs from 'fs';
+import * as uci from 'uci';
+import * as ubus from 'ubus';
+
+const mode = ARGV[0] || 'get';
+function fail(error) {
+    print(sprintf('%J\n', { ok: 0, error }));
+    exit(mode == 'check' ? 1 : 0);
+}
+function read_json(path) {
+    try { return json(fs.readfile(path) || 'null'); } catch (e) { return null; }
+}
+
+let input;
+try {
+    input = (mode == 'check') ? { slot: ARGV[1] } : json(fs.stdin.read(4097) || '{}');
+} catch (e) {
+    fail('roaming_invalid');
+}
+if (type(input) != 'object' || (input.slot != '0' && input.slot != '1'))
+    fail('roaming_invalid');
+
+const slot = +input.slot;
+const cfg = uci.cursor(getenv('MU300_ROAMING_CONFIG'));
+if (slot == 1 && cfg.get('unisoc_modem', 'main', 'sim_slots') != '2')
+    fail('roaming_invalid');
+
+if (mode == 'set') {
+    if (input.enabled != '0' && input.enabled != '1')
+        fail('roaming_invalid');
+    if (!cfg.set('unisoc_modem', 'main', 'allow_roaming' + slot, input.enabled) || !cfg.commit('unisoc_modem'))
+        fail('roaming_save_failed');
+    let bus = ubus.connect(getenv('MU300_ROAMING_SOCKET'), 2);
+    if (bus) bus.event('mu300.roaming-policy', { slot });
+} else if (mode != 'get' && mode != 'check') {
+    fail('roaming_invalid');
+}
+
+const sig_dir = (getenv('MU300_DASH_DIR') || '/tmp/unisoc-modem') + (slot == 1 ? '/sim1' : '');
+const sig = read_json(sig_dir + '/sig.json');
+let reg_stat = sig?.reg?.stat;
+let reg5g_stat = sig?.reg5g?.stat;
+let known = (reg_stat != null || reg5g_stat != null);
+let is_roaming = (reg_stat == 5 || reg_stat == 10 || reg5g_stat == 5 || reg5g_stat == 10);
+
+const enabled = cfg.get('unisoc_modem', 'main', 'allow_roaming' + slot) == '1';
+const blocked = is_roaming && !enabled;
+
+if (mode == 'check')
+    exit(blocked ? 8 : (known ? 0 : 5));
+
+print(sprintf('%J\n', {
+    ok: 1,
+    slot,
+    enabled: +enabled,
+    roaming: known ? +is_roaming : null,
+    blocked: +blocked
+}));

@@ -1,0 +1,104 @@
+#!/bin/sh
+# TCP congestion control and SM8750 5G-A/Wi-Fi 7 hardware multi-core acceleration via host bixi-owrt bridge.
+set -u
+export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+offload_reply() {
+    /usr/bin/ucode -e '
+        import * as fs from "fs";
+        let raw = fs.stdin.read(262145) || "";
+        let obj = null;
+        try { obj = json(raw); } catch (e) {}
+        if (type(obj) != "object") { print("{\"ok\":false,\"error\":\"offload_read_failed\"}\n"); exit(0); }
+        if (!obj.ok) { print(sprintf("%J\n", obj)); exit(0); }
+        print(sprintf("%J\n", {
+            ok: true,
+            supported: true,
+            enabled: !!obj.flow_offload,
+            master_enabled: !!obj.enabled,
+            flow_offload: !!obj.flow_offload,
+            flow_active: !!obj.flow_active,
+            flow_table_present: !!obj.flow_table_present,
+            flow_paused_for_mihomo: !!obj.flow_paused_for_mihomo,
+            flow_devices: type(obj.flow_devices) == "array" ? obj.flow_devices : [],
+            irq_rps: !!obj.irq_rps,
+            mihomo_bigcore: !!obj.mihomo_bigcore,
+            mihomo_active: !!obj.mihomo_active,
+            meta_present: !!obj.meta_present,
+            irq_masks: type(obj.irq_masks) == "object" ? obj.irq_masks : {},
+            flow_error: obj.flow_error ?? null,
+            irq_rps_status: type(obj.irq_rps_status) == "object" ? obj.irq_rps_status : null,
+            mihomo_pids: obj.mihomo_pids ?? null,
+            mihomo_affinity_applied: obj.mihomo_affinity_applied ?? null
+        }));
+    '
+}
+
+action=${1:-get}
+case "$action" in
+    get|boot)
+        exec "$BRIDGE_CALL" '{"action":"netperf_get"}' 15000
+        ;;
+    apply)
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(8193) || "";
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object" || index(["default", "cubic", "bbr"], obj.algorithm) < 0) exit(2);
+            print(sprintf("%J", { action: "netperf_set", algorithm: obj.algorithm }));
+        ' 2>/dev/null) || { echo '{"ok":false,"error":"network_invalid"}'; exit 0; }
+        exec "$BRIDGE_CALL" "$req" 15000
+        ;;
+    offload_get|accel_get)
+        out=$("$BRIDGE_CALL" '{"action":"accel_get"}' 15000 2>/dev/null) || true
+        [ -n "$out" ] || out='{"ok":false,"error":"offload_read_failed"}'
+        printf '%s' "$out" | offload_reply
+        exit 0
+        ;;
+    offload_apply)
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(8193) || "";
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object" || type(obj.enabled) != "bool") exit(2);
+            print(sprintf("%J", { action: "accel_set", enabled: obj.enabled, flow_offload: obj.enabled }));
+        ' 2>/dev/null) || { echo '{"ok":false,"error":"offload_invalid"}'; exit 0; }
+        out=$("$BRIDGE_CALL" "$req" 30000 2>/dev/null) || true
+        [ -n "$out" ] || out='{"ok":false,"error":"offload_apply_failed"}'
+        printf '%s' "$out" | offload_reply
+        exit 0
+        ;;
+    accel_apply)
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(8193) || "";
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object") exit(2);
+            delete obj.ubus_rpc_session;
+            let allowed = ["enabled", "flow_offload", "irq_rps", "mihomo_bigcore"];
+            let payload = { action: "accel_set" };
+            if (exists(obj, "key")) {
+                if (type(obj.key) != "string" || index(allowed, obj.key) < 0 || type(obj.value) != "bool") exit(2);
+                payload[obj.key] = obj.value;
+            } else {
+                let count = 0;
+                for (let k in keys(obj)) {
+                    if (index(allowed, k) < 0 || type(obj[k]) != "bool") exit(2);
+                    payload[k] = obj[k];
+                    count++;
+                }
+                if (count == 0) exit(2);
+            }
+            print(sprintf("%J", payload));
+        ' 2>/dev/null) || { echo '{"ok":false,"error":"offload_invalid"}'; exit 0; }
+        out=$("$BRIDGE_CALL" "$req" 30000 2>/dev/null) || true
+        [ -n "$out" ] || out='{"ok":false,"error":"offload_apply_failed"}'
+        printf '%s' "$out" | offload_reply
+        exit 0
+        ;;
+    *) exit 2 ;;
+esac

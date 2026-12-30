@@ -1,0 +1,52 @@
+#!/usr/bin/ucode
+// bixi APN adapter backed by host bixi-owrt-bridge (/etc/dmail/apn.toml + org.dmail.Data1.Reconnect).
+import * as fs from 'fs';
+
+const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
+const action = ARGV[0] || 'get';
+
+function call_bridge(payload, timeout_ms) {
+    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 15000) + " 2>/dev/null";
+    let p = fs.popen(cmd, 'r');
+    if (!p) return null;
+    let out = p.read('all') || '';
+    p.close();
+    try { return json(trim(out)); } catch (e) { return null; }
+}
+
+if (action == 'needs-identity') {
+    print('0\n');
+    exit(0);
+}
+
+if (action == 'get') {
+    let r = call_bridge({ action: 'apn_get' }, 12000);
+    if (type(r) == 'object') {
+        print(sprintf('%J\n', r));
+    } else {
+        print('{"ok":0,"error":"apn_storage"}\n');
+    }
+    exit(0);
+}
+
+if (action in ['save', 'delete', 'apply', 'auto']) {
+    let raw = fs.readfile('/dev/stdin') || '{}';
+    if (length(raw) > 4096) {
+        print('{"ok":0,"error":"apn_invalid"}\n');
+        exit(0);
+    }
+    let payload = {};
+    try { payload = json(raw) || {}; } catch (e) {
+        print('{"ok":0,"error":"apn_invalid"}\n');
+        exit(0);
+    }
+    let r = call_bridge({ action: 'apn_set', op: action, payload }, 20000);
+    if (type(r) == 'object') {
+        print(sprintf('%J\n', r));
+    } else {
+        print('{"ok":0,"error":"apn_reload"}\n');
+    }
+    exit(0);
+}
+
+print('{"ok":0,"error":"apn_invalid"}\n');

@@ -1,0 +1,62 @@
+#!/usr/bin/ucode
+// bixi QMI/dmail SIM PIN status & unlock adapter (replaces AT+CPIN adapter).
+import * as fs from 'fs';
+
+const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
+const method = ARGV[0] || 'sim_pin_get';
+
+let args = {};
+try { args = json(fs.readfile('/dev/stdin') || '{}'); } catch (e) { args = {}; }
+if (type(args) != 'object') args = {};
+
+if (!(args.slot in ['0', '1'])) {
+    print('{"ok":0,"error":"SIM 卡槽无效"}\n');
+    exit(0);
+}
+const slot = +args.slot;
+
+function call_bridge(payload) {
+    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' 12000 2>/dev/null";
+    let p = fs.popen(cmd, 'r');
+    if (!p) return null;
+    let out = p.read('all') || '';
+    p.close();
+    try { return json(trim(out)); } catch (e) { return null; }
+}
+
+if (method == 'sim_pin_get') {
+    let r = call_bridge({ action: 'sim_pin_get', slot });
+    if (type(r) == 'object' && r.ok) {
+        print(sprintf('%J\n', r));
+        exit(0);
+    }
+    // Fallback to local registration state written by bixi-modemd
+    let reg = null;
+    try { reg = json(fs.readfile('/run/mu300-registration/sim' + slot + '.json') || 'null'); } catch (e) {}
+    if (reg?.state == 'ready') {
+        print('{"ok":1,"state":"READY","enabled":null,"retries":{}}\n');
+    } else if (reg?.state == 'locked') {
+        print('{"ok":1,"state":"SIM PIN","enabled":true,"retries":{}}\n');
+    } else if (reg?.state == 'absent') {
+        print('{"ok":0,"error":"未检测到 SIM 卡"}\n');
+    } else {
+        print(sprintf('%J\n', { ok: 0, error: r?.error || '正在等待调制解调器同步卡状态' }));
+    }
+    exit(0);
+}
+
+if (method == 'sim_pin_unlock') {
+    if (args.kind != 'SIM PIN' || type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
+        print('{"ok":0,"error":"仅支持通过 dmail 解锁 4–8 位 SIM PIN"}\n');
+        exit(0);
+    }
+    let r = call_bridge({ action: 'sim_pin_unlock', slot, pin: args.pin });
+    if (type(r) == 'object' && r.ok) {
+        print('{"ok":1}\n');
+    } else {
+        print(sprintf('%J\n', { ok: 0, error: r?.error || 'PIN 解锁失败' }));
+    }
+    exit(0);
+}
+
+print('{"ok":0,"error":"高通 QMI 平台暂不在容器内修改 SIM PIN 开关，请在宿主机系统设置中操作"}\n');

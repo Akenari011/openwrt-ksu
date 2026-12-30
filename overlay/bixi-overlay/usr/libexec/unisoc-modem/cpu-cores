@@ -1,0 +1,25 @@
+#!/bin/sh
+# CPU online/offline adapter backed by host bixi-owrt bridge (cpu0 protected on host).
+set -u
+export PATH="$PATH:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+action=${1:-get}
+case "$action" in
+    get|boot)
+        exec "$BRIDGE_CALL" '{"action":"cpu_cores_get"}' 15000
+        ;;
+    apply)
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(32769) || "";
+            if (length(raw) > 32768) exit(2);
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object") exit(2);
+            delete obj.ubus_rpc_session;
+            print(sprintf("%J", { action: "cpu_cores_apply", payload: obj }));
+        ' 2>/dev/null) || { echo '{"ok":0,"error":"cpu_cores_invalid"}'; exit 1; }
+        exec "$BRIDGE_CALL" "$req" 30000
+        ;;
+    *) exit 2 ;;
+esac

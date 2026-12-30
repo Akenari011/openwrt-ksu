@@ -1,0 +1,41 @@
+#!/bin/sh
+# bixi adapter for rpcd/unisoc-nfc -> host bixi-owrt-bridge (SN220 nfc0).
+# Never touches NFC firmware download or Slot B eSE.
+set -u
+BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+error() { printf '{"ok":0,"error":"%s"}\n' "$1"; exit 0; }
+
+[ -x "$BRIDGE" ] || error nfc_unavailable
+action=${1:-get}
+case "$action" in
+    get)
+        resp=$("$BRIDGE" '{"action":"nfc_get"}' 2>/dev/null) || error nfc_read_failed
+        ;;
+    set)
+        input=$(cat 2>/dev/null)
+        enabled=$(printf '%s' "$input" | jsonfilter -e '@.enabled' 2>/dev/null)
+        case "$enabled" in
+            1|true) req='{"action":"nfc_set","enabled":true}' ;;
+            0|false) req='{"action":"nfc_set","enabled":false}' ;;
+            *) error nfc_invalid ;;
+        esac
+        resp=$("$BRIDGE" "$req" 2>/dev/null) || error nfc_apply_failed
+        ;;
+    *)
+        error nfc_invalid
+        ;;
+esac
+
+ok=$(printf '%s' "$resp" | jsonfilter -e '@.ok' 2>/dev/null)
+if [ "$ok" != "true" ] && [ "$ok" != "1" ]; then
+    err=$(printf '%s' "$resp" | jsonfilter -e '@.error' 2>/dev/null)
+    error "${err:-nfc_read_failed}"
+fi
+sup=$(printf '%s' "$resp" | jsonfilter -e '@.supported' 2>/dev/null)
+if [ "$sup" = "1" ] || [ "$sup" = "true" ]; then
+    en=$(printf '%s' "$resp" | jsonfilter -e '@.enabled' 2>/dev/null)
+    case "$en" in 1|true) en=1 ;; *) en=0 ;; esac
+    printf '{"ok":1,"supported":1,"enabled":%s}\n' "$en"
+else
+    printf '{"ok":1,"supported":0}\n'
+fi

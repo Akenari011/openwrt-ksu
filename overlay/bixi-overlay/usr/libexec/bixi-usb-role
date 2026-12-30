@@ -1,0 +1,9 @@
+#!/bin/sh
+# Official device-usb role command hook: delegate sysfs role write to host bridge.
+set -u
+case "${1:-}" in
+    host|device) ;;
+    *) printf '{"ok":false,"error":"invalid USB role"}\n'; exit 2 ;;
+esac
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+exec "$BRIDGE_CALL" "{\"action\":\"usb_role_set\",\"role\":\"$1\"}" 20000

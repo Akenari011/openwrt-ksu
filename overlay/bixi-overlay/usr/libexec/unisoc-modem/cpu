@@ -1,0 +1,32 @@
+#!/bin/sh
+# CPU frequency policy adapter backed by host bixi-owrt bridge.
+set -u
+export PATH="$PATH:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+action=${1:-get}
+case "$action" in
+    get)
+        exec "$BRIDGE_CALL" '{"action":"cpu_get"}' 15000
+        ;;
+    apply|forget)
+        if [ "$action" = forget ]; then
+            exec "$BRIDGE_CALL" '{"action":"cpu_forget"}' 15000
+        fi
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(32769) || "";
+            if (length(raw) > 32768) exit(2);
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object") exit(2);
+            delete obj.ubus_rpc_session;
+            print(sprintf("%J", { action: "cpu_apply", payload: obj }));
+        ' 2>/dev/null) || { echo '{"ok":0,"error":"CPU 配置无效"}'; exit 1; }
+        exec "$BRIDGE_CALL" "$req" 30000
+        ;;
+    boot)
+        # Bridge daemon replays persisted CPU policy from /var/lib/bixi-owrt at startup.
+        exec "$BRIDGE_CALL" '{"action":"cpu_get"}' 15000
+        ;;
+    *) exit 2 ;;
+esac

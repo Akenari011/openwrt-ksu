@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Bixi OpenWrt — MIX Flip 2</title>
+<style>
+  :root {
+    --bg: #f4f6fa;
+    --card: #ffffff;
+    --text: #18202c;
+    --muted: #5c677d;
+    --border: #e3e8f0;
+    --primary: #2563eb;
+    --primary-dark: #1d4ed8;
+    --ok: #16a34a;
+    --warn: #d97706;
+    --err: #dc2626;
+    --log-bg: #0f172a;
+    --log-fg: #e2e8f0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0b101b;
+      --card: #131b2c;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #23304a;
+      --primary: #3b82f6;
+      --primary-dark: #2563eb;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 680px; margin: 0 auto; }
+  .header {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 14px; gap: 10px;
+  }
+  .title { font-size: 20px; font-weight: 700; margin: 0; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .badge {
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    white-space: nowrap;
+  }
+  .badge.ok { background: rgba(22,163,74,.16); color: var(--ok); }
+  .badge.warn { background: rgba(217,119,6,.16); color: var(--warn); }
+  .badge.err { background: rgba(220,38,38,.16); color: var(--err); }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 14px 16px; margin-bottom: 12px;
+  }
+  .card h2 { font-size: 14px; margin: 0 0 10px 0; color: var(--muted); font-weight: 600; }
+  .kv { display: flex; justify-content: space-between; padding: 5px 0; border-bottom: 1px dashed var(--border); font-size: 13px; gap: 8px; }
+  .kv:last-child { border-bottom: none; }
+  .kv .k { color: var(--muted); }
+  .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; word-break: break-all; }
+  .btns { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 10px; }
+  .btns.one { grid-template-columns: 1fr; }
+  .btns.three { grid-template-columns: repeat(3, 1fr); }
+  button {
+    border: 1px solid var(--border); background: transparent; color: var(--text);
+    padding: 10px 12px; border-radius: 10px; font-size: 13px; font-weight: 600;
+    cursor: pointer; transition: opacity .15s;
+  }
+  button:active { opacity: .7; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  button.ok { background: var(--ok); border-color: var(--ok); color: #fff; }
+  button.danger { border-color: rgba(220,38,38,.45); color: var(--err); }
+  .row { display: flex; align-items: center; justify-content: space-between; padding: 8px 0; gap: 12px; font-size: 13px; }
+  .row input[type="number"] {
+    width: 96px; padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg); color: var(--text);
+    font-family: ui-monospace, monospace; font-size: 13px;
+  }
+  .switch { position: relative; display: inline-block; width: 44px; height: 24px; flex-shrink: 0; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider {
+    position: absolute; cursor: pointer; inset: 0; background: #94a3b8;
+    border-radius: 24px; transition: .2s;
+  }
+  .slider:before {
+    position: absolute; content: ""; height: 18px; width: 18px; left: 3px; bottom: 3px;
+    background: #fff; border-radius: 50%; transition: .2s;
+  }
+  input:checked + .slider { background: var(--primary); }
+  input:checked + .slider:before { transform: translateX(20px); }
+  pre.log {
+    background: var(--log-bg); color: var(--log-fg); border-radius: 10px;
+    padding: 10px; font-size: 11px; line-height: 1.45; overflow-x: auto;
+    max-height: 260px; overflow-y: auto; margin: 8px 0 0 0; white-space: pre-wrap; word-break: break-all;
+  }
+  .tip { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: #111827; color: #fff; padding: 8px 16px; border-radius: 999px;
+    font-size: 12px; opacity: 0; pointer-events: none; transition: opacity .2s; z-index: 99;
+  }
+  .toast.show { opacity: .95; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="header">
+    <div>
+      <h1 class="title">Bixi OpenWrt</h1>
+      <div class="sub">OpenWrt 25.12.7 · Aurora 1.4.0 · MIX Flip 2 (HyperOS 4)</div>
+    </div>
+    <span id="statusBadge" class="badge warn">检测中...</span>
+  </div>
+
+  <div class="card">
+    <h2>运行状态</h2>
+    <div class="kv"><span class="k">容器 RootFS</span><span class="v" id="vInstalled">—</span></div>
+    <div class="kv"><span class="k">守护 / 桥接</span><span class="v" id="vDaemon">—</span></div>
+    <div class="kv"><span class="k">OpenWrt 进程</span><span class="v" id="vContainer">—</span></div>
+    <div class="kv"><span class="k">本机后台地址</span><span class="v" id="vLocalUrl">—</span></div>
+    <div class="kv"><span class="k">热点局域网地址</span><span class="v" id="vLanUrl">—</span></div>
+
+    <div class="btns" id="openActions">
+      <button class="primary" id="btnOpenBrowser" onclick="openInBrowser()">浏览器打开 LuCI</button>
+      <button id="btnOpenHere" onclick="openHere()">当前页直进 LuCI</button>
+    </div>
+    <div class="btns three">
+      <button onclick="runCtrl('start')">启动</button>
+      <button onclick="runCtrl('restart')">重启</button>
+      <button class="danger" onclick="runCtrl('stop')">停止</button>
+    </div>
+  </div>
+
+  <div class="card" id="bootstrapCard">
+    <h2>容器部署与升级</h2>
+    <div class="tip" id="bootstrapTip">
+      首次使用需一键拉取并验真 OpenWrt 25.12.7 ARM64 官方 RootFS（约 4 MB），原生安装 LuCI / ucode / Aurora 1.4.0 并叠加完整 bixi-openwrt 修改（保留 apk 装插件能力，全程不改系统分区、不影响硬件三绿）。
+    </div>
+    <div class="btns">
+      <button class="ok" id="btnBootstrap" onclick="startBootstrap(false)">一键初始化 / 就地更新</button>
+      <button class="danger" id="btnBootstrapFresh" onclick="startBootstrap(true)">全新重装 RootFS</button>
+    </div>
+    <pre class="log" id="logBox" style="display:none;"></pre>
+  </div>
+
+  <div class="card">
+    <h2>监听与自启设置</h2>
+    <div class="row">
+      <div>
+        <div>热点局域网访问</div>
+        <div class="sub">开启个人热点时自动同步绑定热点网关 IP，供连接热点的电脑访问（永不监听公网蜂窝口）</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="swLan" onchange="saveSettings()">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="row">
+      <div>
+        <div>开机自动启动</div>
+        <div class="sub">手机开机解锁后自动后台拉起 OpenWrt 与桥接服务</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="swAuto" onchange="saveSettings()">
+        <span class="slider"></span>
+      </label>
+    </div>
+    <div class="row">
+      <div>
+        <div>HTTP 监听端口</div>
+        <div class="sub">默认 8080（避开 Surfing / Clash 端口）</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <input type="number" id="inPort" min="1024" max="65535" value="8080">
+        <button onclick="saveSettings()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>日志与插件终端</h2>
+    <div class="btns">
+      <button onclick="loadLogs('container.log')">查看容器日志</button>
+      <button onclick="loadLogs('daemon.log')">查看桥接日志</button>
+    </div>
+    <div class="tip">
+      安装自定义 OpenWrt 软件包：在 Root 终端执行 <code>/data/adb/bixi_openwrt/bin/bixi-owrtd shell</code> 进入容器后直接 <code>apk add &lt;包名&gt;</code>，或直接在 LuCI「系统 → 软件包」安装。
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const BIN = '/data/adb/bixi_openwrt/bin/bixi-owrtd';
+const RUN = '/data/adb/bixi_openwrt/run';
+let gState = null;
+let gPollTimer = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+function ksuExec(cmd) {
+  return new Promise((resolve, reject) => {
+    if (typeof ksu === 'undefined' || typeof ksu.exec !== 'function') {
+      reject(new Error('请在 SukiSU / KernelSU 模块页点击「打开」使用'));
+      return;
+    }
+    const cb = '_bixi_owrt_cb_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+    window[cb] = function(errno, stdout, stderr) {
+      try { delete window[cb]; } catch (e) { window[cb] = undefined; }
+      resolve({ errno: errno, stdout: stdout || '', stderr: stderr || '' });
+    };
+    try {
+      ksu.exec(cmd, '{}', cb);
+    } catch (e) {
+      try { delete window[cb]; } catch (_) {}
+      reject(e);
+    }
+  });
+}
+
+async function refreshStatus() {
+  try {
+    const res = await ksuExec(BIN + ' status-json');
+    if (res.errno !== 0) throw new Error(res.stderr || 'status-json failed');
+    const st = JSON.parse(res.stdout);
+    gState = st;
+
+    const badge = document.getElementById('statusBadge');
+    if (!st.installed) {
+      badge.className = 'badge warn';
+      badge.textContent = '待初始化';
+    } else if (st.container_running && st.bridge_ready) {
+      badge.className = 'badge ok';
+      badge.textContent = '运行中 :' + st.port;
+    } else {
+      badge.className = 'badge err';
+      badge.textContent = '已停止';
+    }
+
+    document.getElementById('vInstalled').textContent = st.installed ? ('已就绪 (OpenWrt ' + st.owrt_version + ')') : '尚未部署';
+    document.getElementById('vDaemon').textContent = (st.daemon_running ? '在线 PID ' + st.daemon_pid : '离线') + (st.bridge_ready ? ' · Socket OK' : '');
+    document.getElementById('vContainer').textContent = st.container_running ? ('运行中 PID ' + st.container_pid) : '未运行';
+    document.getElementById('vLocalUrl').textContent = st.local_url || '—';
+    document.getElementById('vLanUrl').textContent = st.lan_url ? (st.lan_url + ' (' + st.hotspot_iface + ')') : (st.listen_lan ? '热点开启后自动绑定' : '已关闭');
+
+    document.getElementById('swLan').checked = !!st.listen_lan;
+    document.getElementById('swAuto').checked = !!st.auto_start;
+    document.getElementById('inPort').value = st.port || 8080;
+
+    document.getElementById('btnOpenBrowser').disabled = !(st.installed && st.container_running);
+    document.getElementById('btnOpenHere').disabled = !(st.installed && st.container_running);
+  } catch (e) {
+    document.getElementById('statusBadge').className = 'badge err';
+    document.getElementById('statusBadge').textContent = '异常';
+    toast(e.message || '状态获取失败');
+  }
+}
+
+async function openInBrowser() {
+  const url = (gState && gState.local_url) || 'http://127.0.0.1:8080';
+  try {
+    await ksuExec('LD_LIBRARY_PATH= /system/bin/am start -a android.intent.action.VIEW -d "' + url + '"');
+    toast('已拉起系统浏览器打开 ' + url);
+  } catch (e) {
+    window.location.href = url;
+  }
+}
+
+function openHere() {
+  const url = (gState && gState.local_url) || 'http://127.0.0.1:8080';
+  window.location.href = url;
+}
+
+async function runCtrl(op) {
+  toast('正在执行 ' + op + ' ...');
+  try {
+    const r = await ksuExec(BIN + ' ' + op);
+    if (r.errno !== 0) throw new Error(r.stderr || r.stdout);
+    toast('执行成功');
+    setTimeout(refreshStatus, 600);
+  } catch (e) {
+    toast('失败: ' + e.message);
+  }
+}
+
+async function saveSettings() {
+  const port = parseInt(document.getElementById('inPort').value, 10) || 8080;
+  const lan = document.getElementById('swLan').checked ? '1' : '0';
+  const auto = document.getElementById('swAuto').checked ? '1' : '0';
+  try {
+    const r = await ksuExec(BIN + ' config-set --port ' + port + ' --listen-lan ' + lan + ' --auto-start ' + auto);
+    if (r.errno !== 0) throw new Error(r.stderr || r.stdout);
+    toast('配置已保存并应用');
+    setTimeout(refreshStatus, 800);
+  } catch (e) {
+    toast('保存失败: ' + e.message);
+  }
+}
+
+async function startBootstrap(fresh) {
+  if (fresh && !confirm('确定清空重装 OpenWrt RootFS？（会清空容器内配置和已装插件）')) return;
+  const logBox = document.getElementById('logBox');
+  logBox.style.display = 'block';
+  logBox.textContent = '正在后台启动初始化任务，请保持联网...\n';
+  document.getElementById('btnBootstrap').disabled = true;
+  document.getElementById('btnBootstrapFresh').disabled = true;
+
+  const flag = fresh ? '--fresh' : '';
+  const cmd = 'mkdir -p ' + RUN + ' && rm -f ' + RUN + '/bootstrap.done && (' + BIN + ' bootstrap ' + flag + ' >' + RUN + '/bootstrap.log 2>&1; echo $? >' + RUN + '/bootstrap.done) </dev/null >/dev/null 2>&1 &';
+  try {
+    await ksuExec(cmd);
+    clearInterval(gPollTimer);
+    gPollTimer = setInterval(async () => {
+      const r = await ksuExec('tail -n 60 ' + RUN + '/bootstrap.log 2>/dev/null; echo "---RC---"; cat ' + RUN + '/bootstrap.done 2>/dev/null || true');
+      const parts = (r.stdout || '').split('---RC---');
+      logBox.textContent = (parts[0] || '').trim() || '等待输出...';
+      logBox.scrollTop = logBox.scrollHeight;
+      const rc = (parts[1] || '').trim();
+      if (rc !== '') {
+        clearInterval(gPollTimer);
+        document.getElementById('btnBootstrap').disabled = false;
+        document.getElementById('btnBootstrapFresh').disabled = false;
+        if (rc === '0') {
+          toast('初始化完成！点击上方打开 LuCI');
+        } else {
+          toast('初始化失败 (exit ' + rc + ')，请查看日志');
+        }
+        refreshStatus();
+      }
+    }, 1500);
+  } catch (e) {
+    document.getElementById('btnBootstrap').disabled = false;
+    document.getElementById('btnBootstrapFresh').disabled = false;
+    toast('启动失败: ' + e.message);
+  }
+}
+
+async function loadLogs(name) {
+  const logBox = document.getElementById('logBox');
+  logBox.style.display = 'block';
+  try {
+    const r = await ksuExec('tail -n 80 ' + RUN + '/' + name + ' 2>/dev/null || echo "(暂无日志)"');
+    logBox.textContent = r.stdout || '(暂无日志)';
+    logBox.scrollTop = logBox.scrollHeight;
+  } catch (e) {
+    logBox.textContent = '读取日志失败: ' + e.message;
+  }
+}
+
+refreshStatus();
+setInterval(refreshStatus, 6000);
+</script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+#!/bin/sh
+# bixi adapter for /opt/mu300/bin/mu300-sim-radio -> host bixi-owrt-bridge sim_radio_get.
+set -u
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+case "${1:-get}" in
+    get)
+        out=$("$BRIDGE_CALL" '{"action":"sim_radio_get"}' 10000 2>/dev/null) || {
+            printf '{"ok":0,"error":"modem_busy"}\n'
+            exit 0
+        }
+        printf '%s\n' "$out"
+        ;;
+    *)
+        printf '{"ok":0,"error":"unsupported"}\n'
+        exit 1
+        ;;
+esac

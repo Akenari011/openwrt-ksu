@@ -1,0 +1,13 @@
+#!/bin/sh
+# bixi wrapper for device-usb: route role changes through the host bridge hook.
+set -u
+export MU300_USB_ROLE_COMMAND=${MU300_USB_ROLE_COMMAND:-/usr/libexec/bixi-usb-role}
+if [ -z "${MU300_USB_ROLE_FILE:-}" ]; then
+    for _r in /sys/class/usb_role/*/role; do
+        [ -e "$_r" ] || continue
+        MU300_USB_ROLE_FILE="$_r"
+        break
+    done
+fi
+[ -z "${MU300_USB_ROLE_FILE:-}" ] || export MU300_USB_ROLE_FILE
+exec /usr/libexec/unisoc-modem/device-usb.upstream "$@"

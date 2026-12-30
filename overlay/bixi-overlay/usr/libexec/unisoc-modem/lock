@@ -1,0 +1,88 @@
+#!/bin/sh
+# bixi thin adapter for /usr/libexec/unisoc-modem/lock.
+# Reuses lock-jobs.sh for async start/status/worker lifecycle expected by locks.js.
+export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/sbin"
+LIB=${MU300_DASH_BIN:-/usr/libexec/unisoc-modem}
+RUNDIR=${MU300_DASH_DIR:-/tmp/unisoc-modem}
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+SLOT=${MU300_SIM_SLOT:-0}
+case "$SLOT" in 0|1) ;; *) SLOT=0 ;; esac
+mkdir -p "$RUNDIR" 2>/dev/null || true
+
+qs() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g' | tr -d '\r\n')"
+    else
+        printf 'null'
+    fi
+}
+
+validate_apply() {
+    case "${1:-}" in
+        mode)
+            case "${2:-}" in auto|4g|sa|nsa) return 0 ;; *) echo "unsupported mode" >&2; return 1 ;; esac ;;
+        endc)
+            case "${2:-}" in on|off) return 0 ;; *) echo "unsupported endc value" >&2; return 1 ;; esac ;;
+        cell)
+            case "${2:-}" in
+                ""|auto|off|all|lte|nr) return 0 ;;
+                lte:*|nr:*) return 0 ;;
+                *) echo "unsupported cell lock value" >&2; return 1 ;;
+            esac ;;
+        reset)
+            return 0 ;;
+        lte|nr)
+            case "${2:-}" in
+                ""|auto|default) return 0 ;;
+            esac
+            if printf '%s' "${2:-}" | grep -Eq '^[0-9]{1,4}(,[0-9]{1,4})*$'; then
+                return 0
+            fi
+            echo "invalid band list" >&2
+            return 1 ;;
+        auto_apply)
+            case "${2:-}" in on|off|1|0|true|false) return 0 ;; *) echo "auto_apply must be on/off" >&2; return 1 ;; esac ;;
+        volte|vonr)
+            echo "lock kind '$1' is not supported by bixi-qmi-menu yet" >&2
+            return 1 ;;
+        *)
+            echo "unknown lock kind" >&2
+            return 1 ;;
+    esac
+}
+
+. "$LIB/lock-jobs.sh"
+
+case "${1:-}" in
+    get)
+        out=$("$BRIDGE_CALL" "{\"action\":\"lock_get\",\"slot\":$SLOT}" 60000 2>/dev/null) || {
+            err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+            printf '{"auto_apply":0,"error":%s}\n' "$(qs "${err:-锁定状态读取失败，请刷新}")"
+            exit 0
+        }
+        printf '%s\n' "$out"
+        ;;
+    start) job_start "${2:-}" "${3:-}" ;;
+    status) job_status "${2:-}" ;;
+    worker) job_worker "$2" "$3" "$4" ;;
+    apply)
+        kind="${2:-}"
+        val="${3:-}"
+        validate_apply "$kind" "$val" || exit 1
+        req=$(printf '{"action":"lock_set","slot":%s,"kind":%s,"val":%s}' "$SLOT" "$(qs "$kind")" "$(qs "$val")")
+        out=$("$BRIDGE_CALL" "$req" 60000 2>/dev/null) || {
+            err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+            echo "${err:-lock_set failed}" >&2
+            exit 1
+        }
+        ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        printf '%s\n' "$out"
+        ;;
+    replay|verify)
+        exit 0
+        ;;
+    *)
+        echo "usage: $0 get [fresh] | start <kind> <val> | status <id> | apply <kind> <val>" >&2
+        exit 2
+        ;;
+esac

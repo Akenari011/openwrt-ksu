@@ -1,0 +1,3 @@
+#!/bin/sh
+# bixi stub for /opt/mu300/bin/mu300-radio-allowed: host dmail enforces call/airplane guards.
+exit 0

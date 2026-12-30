@@ -1,0 +1,649 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	defaultBaseDir   = "/data/adb/bixi_openwrt"
+	defaultModuleDir = "/data/adb/modules/bixi_openwrt"
+	defaultPort      = 8080
+)
+
+type RuntimeConfig struct {
+	Port      int  `json:"port"`
+	ListenLAN bool `json:"listen_lan"`
+	AutoStart bool `json:"auto_start"`
+}
+
+func defaultRuntimeConfig() RuntimeConfig {
+	return RuntimeConfig{
+		Port:      defaultPort,
+		ListenLAN: true,
+		AutoStart: true,
+	}
+}
+
+func loadRuntimeConfig(baseDir string) RuntimeConfig {
+	cfg := defaultRuntimeConfig()
+	p := filepath.Join(baseDir, "state", "config.json")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return cfg
+	}
+	_ = json.Unmarshal(b, &cfg)
+	if cfg.Port < 1024 || cfg.Port > 65535 {
+		cfg.Port = defaultPort
+	}
+	return cfg
+}
+
+func saveRuntimeConfig(baseDir string, cfg RuntimeConfig) error {
+	if cfg.Port < 1024 || cfg.Port > 65535 {
+		return fmt.Errorf("port must be in 1024..65535")
+	}
+	return writeJSONAtomic(filepath.Join(baseDir, "state", "config.json"), cfg)
+}
+
+// initAndroidNet fixes CGO_ENABLED=0 DNS resolution (Android lacks /etc/resolv.conf)
+// and TLS root CA loading (Android 14/15/16 APEX Conscrypt cacerts).
+func initAndroidNet() {
+	// 1. Custom DNS resolver using Android net.dns1/2 with public DNS fallback
+	net.DefaultResolver = &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 4 * time.Second}
+			servers := detectAndroidDNS()
+			servers = append(servers, "223.5.5.5", "119.29.29.29", "8.8.8.8")
+			var lastErr error
+			for _, s := range servers {
+				if strings.Contains(s, ":") && !strings.HasPrefix(s, "[") {
+					s = "[" + s + "]"
+				}
+				conn, err := d.DialContext(ctx, "udp", s+":53")
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+	}
+
+	// 2. Load Android APEX Conscrypt + system CA certificates if present
+	caDirs := []string{
+		"/apex/com.android.conscrypt/cacerts",
+		"/system/etc/security/cacerts",
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	loaded := 0
+	for _, dir := range caDirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+			if err == nil && pool.AppendCertsFromPEM(raw) {
+				loaded++
+			}
+		}
+		if loaded > 0 {
+			break
+		}
+	}
+	if loaded > 0 {
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+	}
+}
+
+func updateModulePropDesc(status string) {
+	propPath := filepath.Join(defaultModuleDir, "module.prop")
+	raw, err := os.ReadFile(propPath)
+	if err != nil {
+		return
+	}
+	baseDesc := "Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + bixi 5G-A dashboard (zero-leak chroot, preserves hardware GREEN/Locked)."
+	newLine := fmt.Sprintf("description=%s [%s]", baseDesc, status)
+	lines := strings.Split(string(raw), "\n")
+	replaced := false
+	for i, ln := range lines {
+		if strings.HasPrefix(ln, "description=") {
+			lines[i] = newLine
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		lines = append(lines, newLine)
+	}
+	tmp := propPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0o644); err == nil {
+		_ = os.Rename(tmp, propPath)
+	}
+}
+
+type daemonSupervisor struct {
+	baseDir  string
+	bridge   *BridgeServer
+	mu       sync.Mutex
+	cmd      *exec.Cmd
+	curLanIP string
+	curPort  int
+	stopping bool
+	reloadCh chan struct{}
+}
+
+// detachPidFromAppCgroup moves a daemon or container PID out of any caller App's
+// frozen/background cgroup (e.g., SukiSU WebUI ksu.exec) so HyperOS cached-app freezer
+// ("tombstone") never freezes bixi-owrtd or OpenWrt uhttpd when SukiSU goes to background.
+func detachPidFromAppCgroup(pid int) {
+	if pid <= 1 {
+		return
+	}
+	pidStr := strconv.Itoa(pid) + "\n"
+	// Order matters: root cgroup v2 first; if kernel forbids direct root write, fall back to
+	// system/uid_0 cgroup v2; also migrate legacy cgroup v1 freezer/cpuctl/cpuset hierarchies.
+	v2Moved := false
+	for _, p := range []string{
+		"/sys/fs/cgroup/cgroup.procs",
+		"/sys/fs/cgroup/system/cgroup.procs",
+		"/sys/fs/cgroup/uid_0/cgroup.procs",
+	} {
+		if err := os.WriteFile(p, []byte(pidStr), 0o644); err == nil {
+			v2Moved = true
+			break
+		}
+	}
+	_ = v2Moved
+	for _, p := range []string{
+		"/dev/freezer/cgroup.procs",
+		"/dev/cpuctl/cgroup.procs",
+		"/dev/cpuset/cgroup.procs",
+		"/dev/stune/cgroup.procs",
+		"/dev/memcg/cgroup.procs",
+		"/sys/fs/cgroup/memory/cgroup.procs",
+	} {
+		_ = os.WriteFile(p, []byte(pidStr), 0o644)
+	}
+	// Protect background OpenWrt supervisor from Android LMKD kills.
+	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("-500\n"), 0o644)
+}
+
+func (d *daemonSupervisor) run() int {
+	detachPidFromAppCgroup(os.Getpid())
+
+	runDir := filepath.Join(d.baseDir, "run")
+	_ = os.MkdirAll(runDir, 0o750)
+	daemonPidPath := filepath.Join(runDir, "daemon.pid")
+	containerPidPath := filepath.Join(runDir, "container.pid")
+
+	// Stop stale daemon if any
+	if old := readPidFile(daemonPidPath); old > 1 && old != os.Getpid() && pidAlive(old) {
+		_ = syscall.Kill(old, syscall.SIGTERM)
+		time.Sleep(500 * time.Millisecond)
+	}
+	_ = os.WriteFile(daemonPidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+	defer os.Remove(daemonPidPath)
+
+	d.bridge = NewBridgeServer(d.baseDir)
+	if err := d.bridge.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "bixi-owrtd: bridge start failed: %v\n", err)
+		return 1
+	}
+	defer d.bridge.Close()
+
+	d.bridge.replayPersistedHostState()
+	d.reloadCh = make(chan struct{}, 4)
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+
+	go func() {
+		for sig := range sigCh {
+			if sig == syscall.SIGHUP {
+				select {
+				case d.reloadCh <- struct{}{}:
+				default:
+				}
+				continue
+			}
+			d.mu.Lock()
+			d.stopping = true
+			if d.cmd != nil && d.cmd.Process != nil {
+				killProcessGroup(d.cmd.Process.Pid, 4*time.Second)
+			}
+			d.mu.Unlock()
+			_ = os.Remove(containerPidPath)
+			updateModulePropDesc("Stopped")
+			d.bridge.Close()
+			_ = os.Remove(daemonPidPath)
+			os.Exit(0)
+		}
+	}()
+
+	// Background hotspot/LAN watcher & idle shutdown timer
+	go func() {
+		ticker := time.NewTicker(8 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			d.mu.Lock()
+			if d.stopping {
+				d.mu.Unlock()
+				return
+			}
+			d.mu.Unlock()
+			rt := d.bridge.syncHotspotFiles()
+			d.bridge.tickHotspotIdle()
+			cfg := loadRuntimeConfig(d.baseDir)
+			wantIP := ""
+			if cfg.ListenLAN && rt.Active && rt.IP != "" {
+				wantIP = rt.IP
+			}
+			d.mu.Lock()
+			changed := (d.cmd != nil && (wantIP != d.curLanIP || cfg.Port != d.curPort))
+			d.mu.Unlock()
+			if changed {
+				select {
+				case d.reloadCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	rootfs := filepath.Join(d.baseDir, "rootfs")
+	for {
+		d.mu.Lock()
+		if d.stopping {
+			d.mu.Unlock()
+			return 0
+		}
+		d.mu.Unlock()
+
+		if !isRootfsInstalled(rootfs) {
+			updateModulePropDesc("Not Initialized — tap Open to bootstrap")
+			select {
+			case <-d.reloadCh:
+			case <-time.After(5 * time.Second):
+			}
+			continue
+		}
+
+		cfg := loadRuntimeConfig(d.baseDir)
+		rt := d.bridge.syncHotspotFiles()
+		lanIP := ""
+		if cfg.ListenLAN && rt.Active && rt.IP != "" {
+			lanIP = rt.IP
+		}
+		extraEnv := []string{
+			fmt.Sprintf("BIXI_OWRT_PORT=%d", cfg.Port),
+			"BIXI_OWRT_LISTEN_LAN=" + boolTo01(cfg.ListenLAN && lanIP != ""),
+			"BIXI_OWRT_LAN_IP=" + lanIP,
+		}
+		logPath := filepath.Join(runDir, "container.log")
+		logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+
+		cmd := startContainerCmd(d.baseDir, extraEnv, []string{"/usr/libexec/bixi-container-init"})
+		if logFile != nil {
+			cmd.Stdout = logFile
+			cmd.Stderr = logFile
+		}
+		if err := cmd.Start(); err != nil {
+			if logFile != nil {
+				logFile.Close()
+			}
+			fmt.Fprintf(os.Stderr, "bixi-owrtd: container start failed: %v\n", err)
+			updateModulePropDesc("Error starting container")
+			time.Sleep(3 * time.Second)
+			continue
+		}
+
+		d.mu.Lock()
+		d.cmd = cmd
+		d.curLanIP = lanIP
+		d.curPort = cfg.Port
+		d.mu.Unlock()
+
+		_ = os.WriteFile(containerPidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o644)
+		if lanIP != "" {
+			updateModulePropDesc(fmt.Sprintf("Running :%d | LAN %s:%d", cfg.Port, lanIP, cfg.Port))
+		} else {
+			updateModulePropDesc(fmt.Sprintf("Running 127.0.0.1:%d | LAN %s", cfg.Port, onOff(cfg.ListenLAN)))
+		}
+
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- cmd.Wait()
+		}()
+
+		select {
+		case <-doneCh:
+			// Container exited unexpectedly; wait briefly before restart
+			if logFile != nil {
+				logFile.Close()
+			}
+			d.mu.Lock()
+			d.cmd = nil
+			stopping := d.stopping
+			d.mu.Unlock()
+			_ = os.Remove(containerPidPath)
+			if stopping {
+				return 0
+			}
+			time.Sleep(2 * time.Second)
+		case <-d.reloadCh:
+			// Graceful restart to pick up new LAN IP / port / rootfs
+			killProcessGroup(cmd.Process.Pid, 4*time.Second)
+			<-doneCh
+			if logFile != nil {
+				logFile.Close()
+			}
+			d.mu.Lock()
+			d.cmd = nil
+			d.mu.Unlock()
+			_ = os.Remove(containerPidPath)
+		}
+	}
+}
+
+func boolTo01(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+func onOff(b bool) string {
+	if b {
+		return "AUTO"
+	}
+	return "OFF"
+}
+
+func buildStatusObj(baseDir string) map[string]any {
+	cfg := loadRuntimeConfig(baseDir)
+	runDir := filepath.Join(baseDir, "run")
+	dpid := readPidFile(filepath.Join(runDir, "daemon.pid"))
+	cpid := readPidFile(filepath.Join(runDir, "container.pid"))
+	dAlive := pidAlive(dpid)
+	cAlive := pidAlive(cpid)
+	installed := isRootfsInstalled(filepath.Join(baseDir, "rootfs"))
+	sockReady := false
+	if st, err := os.Stat(filepath.Join(runDir, "bridge.sock")); err == nil && (st.Mode()&os.ModeSocket != 0) {
+		sockReady = true
+	}
+	rt := detectHotspotRuntime()
+	lanURL := ""
+	if cfg.ListenLAN && rt.Active && rt.IP != "" {
+		lanURL = fmt.Sprintf("http://%s:%d", rt.IP, cfg.Port)
+	}
+	return map[string]any{
+		"ok":                true,
+		"installed":         installed,
+		"daemon_running":    dAlive,
+		"daemon_pid":        dpid,
+		"container_running": cAlive,
+		"container_pid":     cpid,
+		"bridge_ready":      sockReady,
+		"port":              cfg.Port,
+		"listen_lan":        cfg.ListenLAN,
+		"auto_start":        cfg.AutoStart,
+		"local_url":         fmt.Sprintf("http://127.0.0.1:%d", cfg.Port),
+		"lan_url":           lanURL,
+		"hotspot_active":    rt.Active,
+		"hotspot_iface":     rt.Iface,
+		"hotspot_ip":        rt.IP,
+		"owrt_version":      owrtVersion,
+	}
+}
+
+func stopDaemon(baseDir string) {
+	runDir := filepath.Join(baseDir, "run")
+	if cpid := readPidFile(filepath.Join(runDir, "container.pid")); cpid > 1 {
+		killProcessGroup(cpid, 3*time.Second)
+		_ = os.Remove(filepath.Join(runDir, "container.pid"))
+	}
+	if dpid := readPidFile(filepath.Join(runDir, "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+		_ = syscall.Kill(dpid, syscall.SIGTERM)
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) && pidAlive(dpid) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if pidAlive(dpid) {
+			_ = syscall.Kill(dpid, syscall.SIGKILL)
+		}
+		_ = os.Remove(filepath.Join(runDir, "daemon.pid"))
+	}
+	updateModulePropDesc("Stopped")
+}
+
+func startDaemonBg(baseDir string) error {
+	runDir := filepath.Join(baseDir, "run")
+	_ = os.MkdirAll(runDir, 0o750)
+	if dpid := readPidFile(filepath.Join(runDir, "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+		detachPidFromAppCgroup(dpid)
+		_ = syscall.Kill(dpid, syscall.SIGHUP)
+		return nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		self = filepath.Join(baseDir, "bin", "bixi-owrtd")
+	}
+	logFile, err := os.OpenFile(filepath.Join(runDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	devNull, _ := os.Open(os.DevNull)
+	cmd := exec.Command(self, "--base", baseDir, "daemon")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if devNull != nil {
+		cmd.Stdin = devNull
+	}
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		logFile.Close()
+		if devNull != nil {
+			devNull.Close()
+		}
+		return err
+	}
+	detachPidFromAppCgroup(cmd.Process.Pid)
+	logFile.Close()
+	if devNull != nil {
+		devNull.Close()
+	}
+	return nil
+}
+
+func main() {
+	initAndroidNet()
+
+	baseDir := flag.String("base", defaultBaseDir, "Base directory for OpenWrt runtime & rootfs")
+	flag.Parse()
+	args := flag.Args()
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: bixi-owrtd [--base DIR] <daemon|start|stop|restart|reload|status|status-json|bootstrap|config-set|qmi-probe|exec|shell>")
+		os.Exit(2)
+	}
+
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "_container-init":
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		if err := runContainerInit(*baseDir, rest); err != nil {
+			fmt.Fprintf(os.Stderr, "bixi-owrtd _container-init: %v\n", err)
+			os.Exit(1)
+		}
+	case "daemon":
+		sup := &daemonSupervisor{baseDir: *baseDir}
+		os.Exit(sup.run())
+	case "start":
+		if err := startDaemonBg(*baseDir); err != nil {
+			fmt.Fprintf(os.Stderr, "start failed: %v\n", err)
+			os.Exit(1)
+		}
+		time.Sleep(800 * time.Millisecond)
+		fmt.Println("bixi-openwrt started")
+	case "stop":
+		stopDaemon(*baseDir)
+		fmt.Println("bixi-openwrt stopped")
+	case "restart":
+		stopDaemon(*baseDir)
+		if err := startDaemonBg(*baseDir); err != nil {
+			fmt.Fprintf(os.Stderr, "restart failed: %v\n", err)
+			os.Exit(1)
+		}
+		time.Sleep(800 * time.Millisecond)
+		fmt.Println("bixi-openwrt restarted")
+	case "reload":
+		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+			detachPidFromAppCgroup(dpid)
+			_ = syscall.Kill(dpid, syscall.SIGHUP)
+			fmt.Println("reload signaled")
+		} else {
+			if err := startDaemonBg(*baseDir); err != nil {
+				fmt.Fprintf(os.Stderr, "start failed: %v\n", err)
+				os.Exit(1)
+			}
+			fmt.Println("daemon started")
+		}
+	case "status-json":
+		raw, _ := json.MarshalIndent(buildStatusObj(*baseDir), "", "  ")
+		fmt.Println(string(raw))
+	case "status":
+		st := buildStatusObj(*baseDir)
+		fmt.Printf("Installed : %v (OpenWrt %s)\n", st["installed"], st["owrt_version"])
+		fmt.Printf("Daemon    : running=%v pid=%v bridge=%v\n", st["daemon_running"], st["daemon_pid"], st["bridge_ready"])
+		fmt.Printf("Container : running=%v pid=%v\n", st["container_running"], st["container_pid"])
+		fmt.Printf("Local URL : %s\n", st["local_url"])
+		if lu := jsonStr(st["lan_url"]); lu != "" {
+			fmt.Printf("LAN URL   : %s (iface=%s)\n", lu, st["hotspot_iface"])
+		} else {
+			fmt.Printf("LAN URL   : inactive (listen_lan=%v, hotspot_active=%v)\n", st["listen_lan"], st["hotspot_active"])
+		}
+	case "qmi-probe":
+		b := NewBridgeServer(*baseDir)
+		imeis := readAndroidIMEIs()
+		st0 := b.handleQmiStatus(0)
+		st1 := b.handleQmiStatus(1)
+		summarizeLive := func(st map[string]any) map[string]any {
+			return map[string]any{
+				"serving":     st["serving"],
+				"signal":      st["signal"],
+				"carriers":    st["carriers"],
+				"nr_ca_count": st["nr_ca_count"],
+				"ca_summary":  st["ca_summary"],
+				"is_5ga":      st["is_5ga"],
+				"nr_rrc":      st["nr_rrc"],
+				"lte_rrc":     st["lte_rrc"],
+				"phy_channel": st["phy_channel"],
+				"ident":       st["ident"],
+			}
+		}
+		out := map[string]any{
+			"imeis": imeis,
+			"slot0": b.handleLockGet(0),
+			"slot1": b.handleLockGet(1),
+			"live0": summarizeLive(st0),
+			"live1": summarizeLive(st1),
+		}
+		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 {
+			out["daemon_cgroup"] = readTrim(fmt.Sprintf("/proc/%d/cgroup", dpid))
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(raw))
+	case "config-set":
+		fs := flag.NewFlagSet("config-set", flag.ExitOnError)
+		port := fs.Int("port", -1, "HTTP listen port")
+		lan := fs.String("listen-lan", "", "Listen on hotspot LAN IP (0 or 1)")
+		auto := fs.String("auto-start", "", "Auto start on boot (0 or 1)")
+		_ = fs.Parse(rest)
+		cfg := loadRuntimeConfig(*baseDir)
+		if *port > 0 {
+			cfg.Port = *port
+		}
+		if *lan != "" {
+			cfg.ListenLAN = (*lan == "1" || strings.EqualFold(*lan, "true"))
+		}
+		if *auto != "" {
+			cfg.AutoStart = (*auto == "1" || strings.EqualFold(*auto, "true"))
+		}
+		if err := saveRuntimeConfig(*baseDir, cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "config-set error: %v\n", err)
+			os.Exit(1)
+		}
+		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+			_ = syscall.Kill(dpid, syscall.SIGHUP)
+		}
+		raw, _ := json.Marshal(cfg)
+		fmt.Printf("OK: %s\n", string(raw))
+	case "bootstrap":
+		fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
+		fresh := fs.Bool("fresh", false, "Wipe and reinstall OpenWrt rootfs from scratch")
+		mirror := fs.String("mirror", "", "Optional custom OpenWrt rootfs tarball URL")
+		noStart := fs.Bool("no-start", false, "Do not auto-start daemon after bootstrap")
+		_ = fs.Parse(rest)
+		stopDaemon(*baseDir)
+		if err := bootstrapOpenWrt(*baseDir, *fresh, *mirror, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
+			os.Exit(1)
+		}
+		if !*noStart {
+			if err := startDaemonBg(*baseDir); err != nil {
+				fmt.Fprintf(os.Stderr, "WARN: start daemon failed: %v\n", err)
+			} else {
+				time.Sleep(1200 * time.Millisecond)
+				st := buildStatusObj(*baseDir)
+				fmt.Printf("==> OpenWrt LuCI ready at %s\n", st["local_url"])
+			}
+		}
+	case "exec":
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "Usage: bixi-owrtd exec -- <cmd> [args...]")
+			os.Exit(2)
+		}
+		if err := runInContainer(*baseDir, rest, os.Stdout, os.Stderr, os.Stdin); err != nil {
+			os.Exit(1)
+		}
+	case "shell":
+		if err := runInContainer(*baseDir, []string{"/bin/ash", "-l"}, os.Stdout, os.Stderr, os.Stdin); err != nil {
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand: %s\n", sub)
+		os.Exit(2)
+	}
+}
