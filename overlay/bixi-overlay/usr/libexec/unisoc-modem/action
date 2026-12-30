@@ -13,7 +13,7 @@ fail() {
 }
 
 call_bridge() {
-    _out=$("$BRIDGE_CALL" "$1" "${2:-18000}" 2>/dev/null) || {
+    _out=$("$BRIDGE_CALL" "$1" "${2:-20000}" 2>/dev/null) || {
         _err=$(printf '%s' "$_out" | jsonfilter -e '@.error' 2>/dev/null)
         fail "$3" "${_err:-bridge call failed}"
         return 1
@@ -23,10 +23,14 @@ call_bridge() {
 
 case "${1:-}:${2:-}" in
     data:up)
-        call_bridge '{"action":"data_set","on":true}' 15000 "data up"
+        if call_bridge '{"action":"data_set","on":true}' 18000 "data up"; then
+            ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        fi
         ;;
     data:down)
-        call_bridge '{"action":"data_set","on":false}' 15000 "data down"
+        if call_bridge '{"action":"data_set","on":false}' 18000 "data down"; then
+            ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        fi
         ;;
     wifi:on)
         call_bridge '{"action":"hotspot_set","on":true}' 25000 "wifi on"
@@ -45,15 +49,15 @@ case "${1:-}:${2:-}" in
         fi
         ;;
     modem-reset:)
-        if call_bridge '{"action":"modem_reset"}' 25000 "modem-reset"; then
+        if call_bridge '{"action":"modem_reset"}' 35000 "modem-reset"; then
             ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
         fi
         ;;
     reboot:|poweroff:)
-        fail "$1" "container cannot reboot/poweroff the host device"
+        fail "$1" "容器环境禁止直接重启或关机宿主机，请使用系统电源菜单"
         ;;
     os:*)
-        fail "os ${2}" "dual-boot control is not applicable to containerized OpenWrt"
+        fail "os ${2}" "容器版 OpenWrt 不涉及双系统切换"
         ;;
     *)
         echo "usage: $0 data up|down | wifi on|off | radio on|off | modem-reset" >&2

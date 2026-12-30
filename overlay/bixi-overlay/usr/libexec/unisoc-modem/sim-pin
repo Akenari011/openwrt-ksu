@@ -1,5 +1,5 @@
 #!/usr/bin/ucode
-// bixi QMI/dmail SIM PIN status & unlock adapter (replaces AT+CPIN adapter).
+// Native QMI UIM (0x0B) SIM PIN/PUK status, unlock, enable/disable & change adapter.
 import * as fs from 'fs';
 
 const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
@@ -9,14 +9,14 @@ let args = {};
 try { args = json(fs.readfile('/dev/stdin') || '{}'); } catch (e) { args = {}; }
 if (type(args) != 'object') args = {};
 
-if (!(args.slot in ['0', '1'])) {
+if (!(args.slot in ['0', '1', 0, 1])) {
     print('{"ok":0,"error":"SIM 卡槽无效"}\n');
     exit(0);
 }
 const slot = +args.slot;
 
-function call_bridge(payload) {
-    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' 12000 2>/dev/null";
+function call_bridge(payload, timeout_ms) {
+    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 15000) + " 2>/dev/null";
     let p = fs.popen(cmd, 'r');
     if (!p) return null;
     let out = p.read('all') || '';
@@ -25,12 +25,11 @@ function call_bridge(payload) {
 }
 
 if (method == 'sim_pin_get') {
-    let r = call_bridge({ action: 'sim_pin_get', slot });
+    let r = call_bridge({ action: 'sim_pin_get', slot }, 12000);
     if (type(r) == 'object' && r.ok) {
         print(sprintf('%J\n', r));
         exit(0);
     }
-    // Fallback to local registration state written by bixi-modemd
     let reg = null;
     try { reg = json(fs.readfile('/run/mu300-registration/sim' + slot + '.json') || 'null'); } catch (e) {}
     if (reg?.state == 'ready') {
@@ -46,17 +45,46 @@ if (method == 'sim_pin_get') {
 }
 
 if (method == 'sim_pin_unlock') {
-    if (args.kind != 'SIM PIN' || type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
-        print('{"ok":0,"error":"仅支持通过 dmail 解锁 4–8 位 SIM PIN"}\n');
+    let kind = '' + (args.kind || 'SIM PIN');
+    if (kind == 'SIM PUK') {
+        if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,16}$/) ||
+            type(args.new_pin) != 'string' || !match(args.new_pin, /^[0-9]{4,8}$/)) {
+            print('{"ok":0,"error":"PUK 码（4–16 位）或新 PIN 码（4–8 位）格式无效"}\n');
+            exit(0);
+        }
+        let r = call_bridge({ action: 'sim_pin_unblock', slot, puk: args.pin, new_pin: args.new_pin }, 15000);
+        print(sprintf('%J\n', (type(r) == 'object' && r.ok) ? r : { ok: 0, error: r?.error || 'PUK 解锁失败' }));
         exit(0);
     }
-    let r = call_bridge({ action: 'sim_pin_unlock', slot, pin: args.pin });
-    if (type(r) == 'object' && r.ok) {
-        print('{"ok":1}\n');
-    } else {
-        print(sprintf('%J\n', { ok: 0, error: r?.error || 'PIN 解锁失败' }));
+    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
+        print('{"ok":0,"error":"PIN 码须为 4–8 位数字"}\n');
+        exit(0);
     }
+    let r = call_bridge({ action: 'sim_pin_unlock', slot, pin: args.pin }, 15000);
+    print(sprintf('%J\n', (type(r) == 'object' && r.ok) ? r : { ok: 0, error: r?.error || 'PIN 解锁失败' }));
     exit(0);
 }
 
-print('{"ok":0,"error":"高通 QMI 平台暂不在容器内修改 SIM PIN 开关，请在宿主机系统设置中操作"}\n');
+if (method == 'sim_pin_set') {
+    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/)) {
+        print('{"ok":0,"error":"PIN 码须为 4–8 位数字"}\n');
+        exit(0);
+    }
+    let en = (args.enabled === true || args.enabled === 1 || args.enabled === '1' || args.enabled === 'true');
+    let r = call_bridge({ action: 'sim_pin_set', slot, enabled: en, pin: args.pin }, 15000);
+    print(sprintf('%J\n', (type(r) == 'object' && r.ok) ? r : { ok: 0, error: r?.error || '设置 SIM PIN 锁失败' }));
+    exit(0);
+}
+
+if (method == 'sim_pin_change') {
+    if (type(args.pin) != 'string' || !match(args.pin, /^[0-9]{4,8}$/) ||
+        type(args.new_pin) != 'string' || !match(args.new_pin, /^[0-9]{4,8}$/)) {
+        print('{"ok":0,"error":"旧 PIN 与新 PIN 均须为 4–8 位数字"}\n');
+        exit(0);
+    }
+    let r = call_bridge({ action: 'sim_pin_change', slot, pin: args.pin, new_pin: args.new_pin }, 15000);
+    print(sprintf('%J\n', (type(r) == 'object' && r.ok) ? r : { ok: 0, error: r?.error || '修改 SIM PIN 失败' }));
+    exit(0);
+}
+
+print('{"ok":0,"error":"不支持的 SIM PIN 操作"}\n');

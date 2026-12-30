@@ -1,16 +1,26 @@
 #!/usr/bin/ucode
-// Self-contained per-SIM data roaming policy for bixi container (no /opt/mu300/lib/roaming.uc dependency).
+// Real per-SIM Android Settings.Global.data_roaming bridge adapter for openwrt-ksu.
 import * as fs from 'fs';
 import * as uci from 'uci';
 import * as ubus from 'ubus';
 
+const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
 const mode = ARGV[0] || 'get';
+
 function fail(error) {
     print(sprintf('%J\n', { ok: 0, error }));
     exit(mode == 'check' ? 1 : 0);
 }
 function read_json(path) {
     try { return json(fs.readfile(path) || 'null'); } catch (e) { return null; }
+}
+function call_bridge(payload, timeout_ms) {
+    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 12000) + " 2>/dev/null";
+    let p = fs.popen(cmd, 'r');
+    if (!p) return null;
+    let out = p.read('all') || '';
+    p.close();
+    try { return json(trim(out)); } catch (e) { return null; }
 }
 
 let input;
@@ -19,7 +29,7 @@ try {
 } catch (e) {
     fail('roaming_invalid');
 }
-if (type(input) != 'object' || (input.slot != '0' && input.slot != '1'))
+if (type(input) != 'object' || (input.slot != '0' && input.slot != '1' && input.slot !== 0 && input.slot !== 1))
     fail('roaming_invalid');
 
 const slot = +input.slot;
@@ -27,14 +37,21 @@ const cfg = uci.cursor(getenv('MU300_ROAMING_CONFIG'));
 if (slot == 1 && cfg.get('unisoc_modem', 'main', 'sim_slots') != '2')
     fail('roaming_invalid');
 
+let bridge_res = null;
 if (mode == 'set') {
-    if (input.enabled != '0' && input.enabled != '1')
+    if (input.enabled != '0' && input.enabled != '1' && input.enabled !== 0 && input.enabled !== 1 && type(input.enabled) != 'bool')
         fail('roaming_invalid');
-    if (!cfg.set('unisoc_modem', 'main', 'allow_roaming' + slot, input.enabled) || !cfg.commit('unisoc_modem'))
-        fail('roaming_save_failed');
+    let on = (input.enabled == '1' || input.enabled === 1 || input.enabled === true);
+    bridge_res = call_bridge({ action: 'roaming_set', slot, enabled: on }, 12000);
+    if (!bridge_res || !bridge_res.ok)
+        fail(bridge_res?.error || 'roaming_save_failed');
+    cfg.set('unisoc_modem', 'main', 'allow_roaming' + slot, on ? '1' : '0');
+    cfg.commit('unisoc_modem');
     let bus = ubus.connect(getenv('MU300_ROAMING_SOCKET'), 2);
     if (bus) bus.event('mu300.roaming-policy', { slot });
-} else if (mode != 'get' && mode != 'check') {
+} else if (mode == 'get' || mode == 'check') {
+    bridge_res = call_bridge({ action: 'roaming_get', slot }, 10000);
+} else {
     fail('roaming_invalid');
 }
 
@@ -45,7 +62,12 @@ let reg5g_stat = sig?.reg5g?.stat;
 let known = (reg_stat != null || reg5g_stat != null);
 let is_roaming = (reg_stat == 5 || reg_stat == 10 || reg5g_stat == 5 || reg5g_stat == 10);
 
-const enabled = cfg.get('unisoc_modem', 'main', 'allow_roaming' + slot) == '1';
+let enabled = false;
+if (bridge_res && bridge_res.ok && type(bridge_res.enabled) == 'bool') {
+    enabled = bridge_res.enabled;
+} else {
+    enabled = cfg.get('unisoc_modem', 'main', 'allow_roaming' + slot) == '1';
+}
 const blocked = is_roaming && !enabled;
 
 if (mode == 'check')

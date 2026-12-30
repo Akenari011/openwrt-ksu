@@ -45,7 +45,14 @@ case "${1:-}" in
         if printf '%s' "$resp" | jsonfilter -e '@.available' 2>/dev/null | grep -q '^true$'; then
             ready=true
         fi
-        printf '{"ok":1,"ready":%s,"slots":%s,"saved_sim":%s,"actual_sim":%s}\n' "$ready" "$slots" "$saved" "$actual"
+        data_connected=false
+        dm_state=$(printf '%s' "$resp" | jsonfilter -e '@.data_state' 2>/dev/null)
+        dm_en=$(printf '%s' "$resp" | jsonfilter -e '@.data_enabled' 2>/dev/null)
+        if [ "$dm_state" = "connected" ] && [ "$dm_en" = "true" ]; then
+            data_connected=true
+        fi
+        printf '{"ok":1,"ready":%s,"slots":%s,"saved_sim":%s,"actual_sim":%s,"data_connected":%s,"data_enabled":%s}\n' \
+            "$ready" "$slots" "$saved" "$actual" "$data_connected" "${dm_en:-false}"
         ;;
     start) job_start data "${2:-}" ;;
     status) job_status "${2:-}" ;;

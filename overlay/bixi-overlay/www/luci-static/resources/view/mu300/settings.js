@@ -11,13 +11,13 @@ return view.extend({
 		M.localizeMenu();
 		var t = M.translate;
 		var m = new form.Map('unisoc_modem', t('适配设置'),
-			t('小米 MIX Flip 2 (bixi) 容器化 OpenWrt 与宿主机 QMI / dmail 桥接参数。修改后无需改动看板、锁定或短信页面。'));
+			t('高通 Android KernelSU/SukiSU 容器化 OpenWrt 与宿主机 QMI / Telephony 桥接参数。修改后无需改动看板、锁定或短信页面。'));
 		var s = m.section(form.NamedSection, 'main', 'core', t('平台桥接参数'));
 		s.addremove = false;
 
 		var o = s.option(form.ListValue, 'sim_slots', t('SIM 卡槽数量'));
 		o.value('1', t('单卡')); o.value('2', t('双卡')); o.default = '2'; o.rmempty = false;
-		o.description = t('双卡通过宿主机 QRTR/QMI 与 dmail 独立寻址；查看卡槽不会切换默认上网卡。');
+		o.description = t('双卡通过宿主机 QRTR/QMI 与 Android Telephony 独立寻址；查看卡槽不会切换默认上网卡。');
 
 		['0', '1'].forEach(function(slot) {
 			var opt = s.option(form.Value, 'sim' + slot + '_device', t('分卡网卡映射') + ' · SIM ' + (Number(slot) + 1));
@@ -28,7 +28,7 @@ return view.extend({
 
 		o = s.option(form.Value, 'sms_command', t('短信桥接适配器'));
 		o.placeholder = '/usr/libexec/bixi-sms';
-		o.description = t('对接宿主机 QMI WMS / dmail 消息库（支持 list、show、send、delete、sync）。');
+		o.description = t('对接宿主机 QMI WMS 与 Android 短信数据库（支持 list、show、send、delete、sync）。');
 
 		o = s.option(form.Value, 'sms_pool', t('本地短信池目录'));
 		o.placeholder = '/etc/mu300/sms';

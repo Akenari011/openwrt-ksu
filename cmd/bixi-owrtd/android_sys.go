@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,27 +18,36 @@ import (
 )
 
 const (
-	smsDBPath     = "/data/data/com.android.providers.telephony/databases/mmssms.db"
-	smsPageSize   = 10
-	cpuSysDir     = "/sys/devices/system/cpu"
-	usbRolePath   = "/sys/class/usb_role/a600000.dwc3-role-switch/role"
-	usbRoleAlt    = "/sys/class/usb_role/a600000.ssusb-role-switch/role"
-	iptablesBin   = "/system/bin/iptables"
-	ip6tablesBin  = "/system/bin/ip6tables"
-	ttlChainName  = "BIXI_OWRT_TTL"
+	smsPageSize  = 10
+	cpuSysDir    = "/sys/devices/system/cpu"
+	usbRolePath  = "/sys/class/usb_role/a600000.dwc3-role-switch/role"
+	usbRoleAlt   = "/sys/class/usb_role/a600000.ssusb-role-switch/role"
+	iptablesBin  = "/system/bin/iptables"
+	ip6tablesBin = "/system/bin/ip6tables"
+	ttlChainName = "BIXI_OWRT_TTL"
+	accelNftTbl  = "bixi_accel"
 )
 
 var (
-	sysMu            sync.Mutex
-	hsCacheMu        sync.Mutex
-	hsCache          hotspotRuntime
-	hsCacheAt        time.Time
-	hsCacheTTL       = 3 * time.Second
-	idleLastActiveAt = time.Now()
-	reMacAddr        = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
-	reStationHead    = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
-	reIpNeigh        = regexp.MustCompile(`^([0-9.]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
-	reDigitsOnly     = regexp.MustCompile(`^[0-9]+$`)
+	sysMu             sync.Mutex
+	hsCacheMu         sync.Mutex
+	hsCache           hotspotRuntime
+	hsCacheAt         time.Time
+	hsCacheTTL        = 3 * time.Second
+	idleMu            sync.Mutex
+	idleLastActiveAt  = time.Now()
+	nftProbeOnce      sync.Once
+	nftFlowSupported  bool
+	nftBinPath        string
+	cpuBaselineOnce   sync.Once
+	reMacAddr         = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
+	reStationHead     = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
+	reIpNeigh         = regexp.MustCompile(`^([0-9.]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
+	reDigitsOnly      = regexp.MustCompile(`^[0-9]+$`)
+	reXmlString       = regexp.MustCompile(`<string\s+name="([^"]+)"[^>]*>([^<]*)</string>`)
+	reXmlInt          = regexp.MustCompile(`<int\s+name="([^"]+)"\s+value="(-?\d+)"\s*/>`)
+	reXmlBool         = regexp.MustCompile(`<boolean\s+name="([^"]+)"\s+value="(true|false)"\s*/>`)
+	reParcelFirstWord = regexp.MustCompile(`0x00000000:\s+([0-9a-fA-F]{8})`)
 )
 
 func readTrim(path string) string {
@@ -85,21 +95,121 @@ func readJSONMap(path string) map[string]any {
 	return m
 }
 
-// ---------- Hotspot (Android SoftAP + iw + ip neigh) ----------
+func findHostIwBin() string {
+	for _, p := range []string{"/system/bin/iw", "/vendor/bin/iw", "/system_ext/bin/iw"} {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return "/system/bin/iw"
+}
+
+// ---------- Hotspot (Android SoftAP XML + cmd wifi + iw + ip neigh) ----------
+
+type softApXmlConfig struct {
+	Found      bool
+	SSID       string
+	Passphrase string
+	Security   string // open, wpa2, wpa2-wpa3, wpa3
+	Band       string // bg, a, 6ghz
+	Hidden     bool
+}
+
+func parseSoftApXML(raw string) softApXmlConfig {
+	cfg := softApXmlConfig{}
+	if strings.TrimSpace(raw) == "" {
+		return cfg
+	}
+	for _, m := range reXmlString.FindAllStringSubmatch(raw, -1) {
+		name := m[1]
+		val := html.UnescapeString(m[2])
+		switch name {
+		case "SSID", "WifiSsid":
+			if cfg.SSID == "" && val != "" {
+				cfg.SSID = strings.Trim(val, `"`)
+				cfg.Found = true
+			}
+		case "Passphrase":
+			cfg.Passphrase = val
+			cfg.Found = true
+		}
+	}
+	for _, m := range reXmlInt.FindAllStringSubmatch(raw, -1) {
+		name := m[1]
+		val, err := strconv.Atoi(m[2])
+		if err != nil {
+			continue
+		}
+		switch name {
+		case "SecurityType":
+			cfg.Found = true
+			switch val {
+			case 0:
+				cfg.Security = "open"
+			case 1:
+				cfg.Security = "wpa2"
+			case 2:
+				cfg.Security = "wpa2-wpa3"
+			case 3:
+				cfg.Security = "wpa3"
+			}
+		case "Band", "Bands":
+			cfg.Found = true
+			switch {
+			case (val & 4) != 0:
+				cfg.Band = "6ghz"
+			case (val & 2) != 0:
+				cfg.Band = "a"
+			case (val & 1) != 0:
+				cfg.Band = "bg"
+			}
+		}
+	}
+	for _, m := range reXmlBool.FindAllStringSubmatch(raw, -1) {
+		if m[1] == "HiddenSSID" {
+			cfg.Hidden = (m[2] == "true")
+			cfg.Found = true
+		}
+	}
+	if cfg.Security == "" {
+		if cfg.Passphrase != "" {
+			cfg.Security = "wpa2"
+		} else if cfg.Found {
+			cfg.Security = "open"
+		}
+	}
+	return cfg
+}
+
+func readAndroidSoftApXML() softApXmlConfig {
+	for _, p := range []string{
+		"/data/misc/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml",
+		"/data/misc/wifi/WifiConfigStoreSoftAp.xml",
+	} {
+		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+			cfg := parseSoftApXML(string(raw))
+			if cfg.Found {
+				return cfg
+			}
+		}
+	}
+	return softApXmlConfig{}
+}
 
 type hotspotRuntime struct {
-	Active   bool
-	Iface    string
-	IP       string
-	SSID     string
-	Band     string // bg, a, 6ghz
-	Standard string // 5, 6, 7
-	Channel  string
-	Freq     int
-	Width    string
-	Security string
-	Hidden   bool
-	Country  string
+	Active     bool
+	Iface      string
+	IP         string
+	SSID       string
+	Passphrase string
+	Band       string // bg, a, 6ghz
+	Standard   string // 5, 6, 7
+	Channel    string
+	Freq       int
+	Width      string
+	Security   string // open, wpa2, wpa2-wpa3, wpa3
+	Hidden     bool
+	Country    string
 }
 
 func invalidateHotspotCache() {
@@ -117,11 +227,25 @@ func isUnicastPeerMac(mac string) bool {
 	if err != nil {
 		return false
 	}
-	// Reject multicast/broadcast MACs (LSB of first octet == 1)
 	return (b0 & 1) == 0
 }
 
-// detectHotspotRuntime inspects `iw dev`, `ip addr`, and `dumpsys wifi` to find active Android SoftAP.
+func normalizeHotspotSecurity(sec string) string {
+	switch strings.ToLower(strings.TrimSpace(sec)) {
+	case "open", "none", "nopass", "0":
+		return "open"
+	case "wpa3", "sae", "3":
+		return "wpa3"
+	case "wpa2-wpa3", "wpa3_transition", "sae-mixed", "psk2+sae", "2":
+		return "wpa2-wpa3"
+	case "wpa2", "psk2", "1":
+		return "wpa2"
+	default:
+		return "wpa2"
+	}
+}
+
+// detectHotspotRuntime inspects `iw dev`, `ip addr`, WifiConfigStoreSoftAp.xml, and `dumpsys wifi`.
 func detectHotspotRuntime() hotspotRuntime {
 	hsCacheMu.Lock()
 	if !hsCacheAt.IsZero() && time.Since(hsCacheAt) < hsCacheTTL {
@@ -131,11 +255,19 @@ func detectHotspotRuntime() hotspotRuntime {
 	}
 	hsCacheMu.Unlock()
 
-	rt := hotspotRuntime{Security: "wpa2"}
+	xmlCfg := readAndroidSoftApXML()
+	rt := hotspotRuntime{
+		SSID:       xmlCfg.SSID,
+		Passphrase: xmlCfg.Passphrase,
+		Band:       xmlCfg.Band,
+		Security:   nonEmpty(xmlCfg.Security, "wpa2"),
+		Hidden:     xmlCfg.Hidden,
+	}
 	nonAPIfaces := map[string]bool{}
+	iwBin := findHostIwBin()
 
 	// 1. Scan `iw dev` for any interface strictly in `type AP` (excluding P2P-GO / managed STA).
-	rc, iwOut, _ := runAndroidCmd(3*time.Second, "/system/bin/iw", "dev")
+	rc, iwOut, _ := runAndroidCmd(3*time.Second, iwBin, "dev")
 	if rc == 0 {
 		var curIf, curType, curSSID, curCh, curWidth string
 		var curFreq int
@@ -227,26 +359,20 @@ func detectHotspotRuntime() hotspotRuntime {
 		}
 	}
 
-	// 4. Parse SSID / security from dumpsys wifi only when hotspot is active and SSID missing
-	if rt.Active && rt.SSID == "" {
+	// 4. Fallback to dumpsys wifi if XML did not provide SSID or SecurityType
+	if !xmlCfg.Found && (rt.SSID == "" || rt.Active) {
 		rc, wOut, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "wifi")
 		if rc == 0 {
 			reSsid := regexp.MustCompile(`SoftApConfiguration:[^\n]*SSID:\s*"([^"]+)"`)
-			if m := reSsid.FindStringSubmatch(wOut); m != nil {
+			if m := reSsid.FindStringSubmatch(wOut); m != nil && rt.SSID == "" {
 				rt.SSID = m[1]
 			}
 			reSec := regexp.MustCompile(`SoftApConfiguration:[^\n]*SecurityType:\s*(\d+)`)
 			if m := reSec.FindStringSubmatch(wOut); m != nil {
-				switch m[1] {
-				case "0":
-					rt.Security = "none"
-				case "1":
-					rt.Security = "wpa2"
-				case "2":
-					rt.Security = "wpa2-wpa3"
-				case "3":
-					rt.Security = "wpa3"
-				}
+				rt.Security = normalizeHotspotSecurity(m[1])
+			}
+			if strings.Contains(wOut, "HiddenSSID: true") {
+				rt.Hidden = true
 			}
 		}
 	}
@@ -283,6 +409,42 @@ func ifacePrivateIPv4(name string) string {
 	return ""
 }
 
+func parseBitrateMbps(v string) (float64, bool) {
+	fields := strings.Fields(v)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	n, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if len(fields) >= 2 && strings.HasPrefix(strings.ToLower(fields[1]), "kbit") {
+		n = n / 1000.0
+	}
+	return n, true
+}
+
+func readTetheringHostnames() map[string]string {
+	hosts := map[string]string{}
+	// Best-effort scan common Android dnsmasq/dhcp lease paths if present
+	for _, p := range []string{
+		"/data/misc/dhcp/dnsmasq.leases",
+		"/data/misc/tethering/dnsmasq.leases",
+	} {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		for _, ln := range strings.Split(string(raw), "\n") {
+			f := strings.Fields(ln)
+			if len(f) >= 4 && f[3] != "*" && f[3] != "" {
+				hosts[strings.ToLower(f[1])] = f[3]
+			}
+		}
+	}
+	return hosts
+}
+
 func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]any) {
 	if iface == "" {
 		return []map[string]any{}, []map[string]any{}
@@ -292,6 +454,7 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	if ifc, err := net.InterfaceByName(iface); err == nil && len(ifc.HardwareAddr) > 0 {
 		selfMac = strings.ToLower(ifc.HardwareAddr.String())
 	}
+	hostByMac := readTetheringHostnames()
 
 	// 1. Read ARP / neighbor table for MAC -> IP enrichment (separate REACHABLE vs all non-failed).
 	ipByMac := map[string]string{}
@@ -320,7 +483,7 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	stations := []map[string]any{}
 	leases := []map[string]any{}
 	seen := map[string]bool{}
-	sRc, sOut, _ := runAndroidCmd(3*time.Second, "/system/bin/iw", "dev", iface, "station", "dump")
+	sRc, sOut, _ := runAndroidCmd(3*time.Second, findHostIwBin(), "dev", iface, "station", "dump")
 	if sRc == 0 {
 		var cur map[string]any
 		flush := func() {
@@ -333,12 +496,16 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 				if ip, ok := ipByMac[mac]; ok {
 					cur["ip"] = ip
 				}
+				if h, ok := hostByMac[mac]; ok && h != "" {
+					cur["host"] = h
+					cur["hostname"] = h
+				}
 				stations = append(stations, cur)
 				leases = append(leases, map[string]any{
 					"expires": time.Now().Unix() + 3600,
 					"mac":     mac,
 					"ip":      nonEmpty(jsonStr(cur["ip"]), "0.0.0.0"),
-					"host":    nil,
+					"host":    cur["host"],
 				})
 			}
 		}
@@ -347,9 +514,18 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 			if m := reStationHead.FindStringSubmatch(t); m != nil {
 				flush()
 				cur = map[string]any{
-					"mac":  strings.ToLower(m[1]),
-					"ip":   nil,
-					"host": nil,
+					"mac":            strings.ToLower(m[1]),
+					"ip":             nil,
+					"host":           nil,
+					"hostname":       nil,
+					"signal":         nil,
+					"downlink_mbps":  nil,
+					"uplink_mbps":    nil,
+					"connected_time": nil,
+					"downlink_bytes": int64(0),
+					"uplink_bytes":   int64(0),
+					"rx_bytes":       int64(0),
+					"tx_bytes":       int64(0),
 				}
 				continue
 			}
@@ -377,30 +553,39 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 				if len(fields) >= 2 {
 					cur["tx"] = fields[0] + " " + fields[1]
 				}
+				if mbps, ok := parseBitrateMbps(v); ok {
+					cur["downlink_mbps"] = mbps
+				}
 			case "rx bitrate":
 				fields := strings.Fields(v)
 				if len(fields) >= 2 {
 					cur["rx"] = fields[0] + " " + fields[1]
 				}
+				if mbps, ok := parseBitrateMbps(v); ok {
+					cur["uplink_mbps"] = mbps
+				}
 			case "connected time":
 				fields := strings.Fields(v)
 				if len(fields) > 0 {
 					if sec, err := strconv.Atoi(fields[0]); err == nil {
+						cur["connected_time"] = sec
 						cur["conn"] = fmt.Sprintf("%d min", sec/60)
 					}
 				}
 			case "rx bytes":
 				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 					cur["rx_bytes"] = n
+					cur["uplink_bytes"] = n
 				}
 			case "tx bytes":
 				if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 					cur["tx_bytes"] = n
+					cur["downlink_bytes"] = n
 				}
 			}
 		}
 		flush()
-		// When `iw station dump` succeeds, do NOT append disconnected STALE ARP entries.
+		sort.Slice(stations, func(i, j int) bool { return jsonStr(stations[i]["mac"]) < jsonStr(stations[j]["mac"]) })
 		return stations, leases
 	}
 
@@ -410,14 +595,24 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 			continue
 		}
 		seen[mac] = true
-		stations = append(stations, map[string]any{"mac": mac, "ip": ip, "host": nil})
+		var host any
+		if h, ok := hostByMac[mac]; ok && h != "" {
+			host = h
+		}
+		stations = append(stations, map[string]any{
+			"mac":      mac,
+			"ip":       ip,
+			"host":     host,
+			"hostname": host,
+		})
 		leases = append(leases, map[string]any{
 			"expires": time.Now().Unix() + 3600,
 			"mac":     mac,
 			"ip":      ip,
-			"host":    nil,
+			"host":    host,
 		})
 	}
+	sort.Slice(stations, func(i, j int) bool { return jsonStr(stations[i]["mac"]) < jsonStr(stations[j]["mac"]) })
 	return stations, leases
 }
 
@@ -435,10 +630,11 @@ func (b *BridgeServer) syncHotspotFiles() hotspotRuntime {
 		"band":     emptyToNil(rt.Band),
 		"standard": emptyToNil(rt.Standard),
 		"ssid":     emptyToNil(rt.SSID),
-		"security": rt.Security,
+		"security": normalizeHotspotSecurity(rt.Security),
 		"hidden":   rt.Hidden,
 		"channel":  emptyToNil(rt.Channel),
 		"country":  emptyToNil(rt.Country),
+		"freq":     rt.Freq,
 		"width":    emptyToNil(rt.Width),
 	}
 	_ = writeJSONAtomic(filepath.Join(hsDir, "status.json"), statusObj)
@@ -469,7 +665,7 @@ func (b *BridgeServer) handleHotspotStatus() map[string]any {
 		"band":          emptyToNil(rt.Band),
 		"standard":      emptyToNil(rt.Standard),
 		"ssid":          emptyToNil(rt.SSID),
-		"security":      rt.Security,
+		"security":      normalizeHotspotSecurity(rt.Security),
 		"hidden":        rt.Hidden,
 		"channel":       emptyToNil(rt.Channel),
 		"country":       emptyToNil(rt.Country),
@@ -496,60 +692,113 @@ func (b *BridgeServer) handleHotspotClients() map[string]any {
 
 func (b *BridgeServer) handleHotspotConfigGet() map[string]any {
 	rt := detectHotspotRuntime()
+	stations, _ := parseAndroidHotspotClients(rt.Iface)
 	saved := readJSONMap(filepath.Join(b.stateDir(), "hotspot.json"))
 	ssid := rt.SSID
 	if ssid == "" && saved != nil {
 		ssid = jsonStr(saved["ssid"])
 	}
+	pass := rt.Passphrase
+	if pass == "" && saved != nil {
+		pass = nonEmpty(jsonStr(saved["passphrase"]), jsonStr(saved["password"]))
+	}
 	band := rt.Band
+	if band == "" && saved != nil {
+		band = jsonStr(saved["band"])
+	}
 	if band == "" {
 		band = "a"
 	}
-	return map[string]any{
-		"ok":        true,
-		"active":    rt.Active,
-		"ssid":      ssid,
-		"band":      band,
-		"standard":  nonEmpty(rt.Standard, "6"),
-		"security":  nonEmpty(rt.Security, "wpa2"),
-		"hidden":    rt.Hidden,
-		"channel":   nonEmpty(rt.Channel, "auto"),
-		"country":   nonEmpty(rt.Country, "CN"),
-		"txpower":   "auto",
-		"has_psk":   true,
-		"ap_ip":     emptyToNil(rt.IP),
-		"listen_lan": loadRuntimeConfig(b.baseDir).ListenLAN,
+	sec := normalizeHotspotSecurity(rt.Security)
+	if sec == "open" && pass != "" && rt.Passphrase == "" {
+		sec = "wpa2"
 	}
+	hasPass := sec != "open" && pass != ""
+	return map[string]any{
+		"ok":            true,
+		"active":        rt.Active,
+		"enabled":       rt.Active,
+		"iface":         emptyToNil(rt.Iface),
+		"ssid":          ssid,
+		"band":          band,
+		"standard":      nonEmpty(rt.Standard, "6"),
+		"security":      sec,
+		"hidden":        rt.Hidden,
+		"channel":       nonEmpty(rt.Channel, "auto"),
+		"freq":          rt.Freq,
+		"width":         emptyToNil(rt.Width),
+		"country":       nonEmpty(rt.Country, "CN"),
+		"txpower":       "auto",
+		"has_psk":       hasPass,
+		"has_password":  hasPass,
+		"passphrase":    pass,
+		"clients_count": len(stations),
+		"ap_ip":         emptyToNil(rt.IP),
+		"ip":            emptyToNil(rt.IP),
+		"listen_lan":    loadRuntimeConfig(b.baseDir).ListenLAN,
+	}
+}
+
+func startSoftApWithParams(ssid, sec, pass, band string, hidden bool) (int, string, string) {
+	secArg := "wpa2"
+	switch normalizeHotspotSecurity(sec) {
+	case "open":
+		secArg = "open"
+	case "wpa3":
+		secArg = "wpa3"
+	case "wpa2-wpa3":
+		secArg = "wpa3_transition"
+	default:
+		secArg = "wpa2"
+	}
+	bandArg := "5"
+	switch strings.ToLower(strings.TrimSpace(band)) {
+	case "bg", "2g", "2.4", "2":
+		bandArg = "2"
+	case "6ghz", "6g", "6":
+		bandArg = "6"
+	default:
+		bandArg = "5"
+	}
+	args := []string{"wifi", "start-softap", ssid, secArg}
+	if secArg != "open" {
+		args = append(args, pass)
+	}
+	args = append(args, "-b", bandArg)
+	if hidden {
+		args = append(args, "-x")
+	}
+	return runAndroidCmd(12*time.Second, "/system/bin/cmd", args...)
 }
 
 func (b *BridgeServer) handleHotspotSet(on bool) map[string]any {
 	if on {
-		// Try `cmd wifi start-softap` with saved/default args or `cmd tethering`
 		rc, out, errStr := runAndroidCmd(12*time.Second, "/system/bin/cmd", "connectivity", "tethering", "wifi", "start")
 		if rc != 0 {
-			// Fallback to cmd wifi start-softap if SSID saved
+			xmlCfg := readAndroidSoftApXML()
 			saved := readJSONMap(filepath.Join(b.stateDir(), "hotspot.json"))
-			ssid := nonEmpty(jsonStr(saved["ssid"]), "Xiaomi-MIX-Flip2")
-			psk := jsonStr(saved["passphrase"])
-			if len(psk) >= 8 {
-				rc, out, errStr = runAndroidCmd(12*time.Second, "/system/bin/cmd", "wifi", "start-softap", ssid, "wpa2", psk, "-b", "5")
+			ssid := nonEmpty(xmlCfg.SSID, nonEmpty(jsonStr(saved["ssid"]), "Xiaomi-MIX-Flip2"))
+			sec := nonEmpty(xmlCfg.Security, nonEmpty(jsonStr(saved["security"]), "wpa2"))
+			pass := nonEmpty(xmlCfg.Passphrase, nonEmpty(jsonStr(saved["passphrase"]), jsonStr(saved["password"])))
+			band := nonEmpty(xmlCfg.Band, nonEmpty(jsonStr(saved["band"]), "a"))
+			hidden := xmlCfg.Hidden
+			if normalizeHotspotSecurity(sec) == "open" || len(pass) >= 8 {
+				rc, out, errStr = startSoftApWithParams(ssid, sec, pass, band, hidden)
 			}
 		}
 		if rc != 0 {
-			return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "请在 HyperOS 状态栏快捷开关中开启个人热点")}
+			return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "开启热点失败，请检查 Wi-Fi/热点状态")}
 		}
 	} else {
-		rc, out, errStr := runAndroidCmd(10*time.Second, "/system/bin/cmd", "wifi", "stop-softap")
-		if rc != 0 {
-			rc, out, errStr = runAndroidCmd(10*time.Second, "/system/bin/cmd", "connectivity", "tethering", "wifi", "stop")
-		}
-		if rc != 0 {
-			return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "关闭热点失败")}
+		rc1, out1, err1 := runAndroidCmd(10*time.Second, "/system/bin/cmd", "connectivity", "tethering", "wifi", "stop")
+		rc2, out2, err2 := runAndroidCmd(10*time.Second, "/system/bin/cmd", "wifi", "stop-softap")
+		if rc1 != 0 && rc2 != 0 {
+			return map[string]any{"ok": false, "error": lastLine(err2+"\n"+out2+"\n"+err1+"\n"+out1, "关闭热点失败")}
 		}
 	}
 	invalidateHotspotCache()
 	b.syncHotspotFiles()
-	return map[string]any{"ok": true, "active": on}
+	return map[string]any{"ok": true, "active": on, "config": b.handleHotspotConfigGet()}
 }
 
 func (b *BridgeServer) handleHotspotConfigSet(raw any) map[string]any {
@@ -557,21 +806,150 @@ func (b *BridgeServer) handleHotspotConfigSet(raw any) map[string]any {
 	if !ok {
 		return map[string]any{"ok": false, "error": "配置参数无效"}
 	}
-	// Persist locally (and apply country code if provided)
+	cur := b.handleHotspotConfigGet()
 	saved := readJSONMap(filepath.Join(b.stateDir(), "hotspot.json"))
 	if saved == nil {
 		saved = map[string]any{}
 	}
-	for _, k := range []string{"ssid", "passphrase", "band", "standard", "security", "channel", "country", "hidden"} {
+
+	// Normalize both `password` and `passphrase`
+	newPass := ""
+	passProvided := false
+	if v, exists := m["passphrase"]; exists && strings.TrimSpace(jsonStr(v)) != "" {
+		newPass = jsonStr(v)
+		passProvided = true
+	} else if v, exists := m["password"]; exists && strings.TrimSpace(jsonStr(v)) != "" {
+		newPass = jsonStr(v)
+		passProvided = true
+	}
+
+	ssid := nonEmpty(strings.TrimSpace(jsonStr(m["ssid"])), nonEmpty(jsonStr(cur["ssid"]), "Xiaomi-MIX-Flip2"))
+	sec := normalizeHotspotSecurity(nonEmpty(jsonStr(m["security"]), jsonStr(cur["security"])))
+	band := nonEmpty(strings.TrimSpace(jsonStr(m["band"])), nonEmpty(jsonStr(cur["band"]), "a"))
+	hidden, hasHidden := parseBoolArg(m["hidden"])
+	if !hasHidden {
+		hidden, _ = cur["hidden"].(bool)
+	}
+	effectivePass := nonEmpty(newPass, jsonStr(cur["passphrase"]))
+	if sec != "open" && passProvided && len(newPass) < 8 {
+		return map[string]any{"ok": false, "error": "WPA2/WPA3 热点密码至少需要 8 位字符"}
+	}
+
+	saved["ssid"] = ssid
+	saved["security"] = sec
+	saved["band"] = band
+	saved["hidden"] = hidden
+	if effectivePass != "" {
+		saved["passphrase"] = effectivePass
+	}
+	for _, k := range []string{"standard", "channel", "country"} {
 		if v, exists := m[k]; exists {
 			saved[k] = v
 		}
 	}
 	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "hotspot.json"), saved)
+
 	if cc := strings.ToUpper(strings.TrimSpace(jsonStr(m["country"]))); len(cc) == 2 {
 		_, _, _ = runAndroidCmd(4*time.Second, "/system/bin/cmd", "wifi", "force-country-code", "enabled", cc)
 	}
-	return map[string]any{"ok": true, "saved": true, "note": "已保存；部分热点高级参数请配合 HyperOS 系统热点设置生效"}
+
+	wantEnabled, hasEnabled := parseBoolArg(m["enabled"])
+	wasActive, _ := cur["active"].(bool)
+	var applyWarn string
+	if hasEnabled && !wantEnabled {
+		res := b.handleHotspotSet(false)
+		if ok, _ := res["ok"].(bool); !ok {
+			return res
+		}
+	} else if (hasEnabled && wantEnabled) || wasActive {
+		// Apply parameters to live SoftAP via `cmd wifi start-softap` (restart SoftAP cleanly if already up)
+		if sec == "open" || len(effectivePass) >= 8 {
+			if wasActive {
+				_, _, _ = runAndroidCmd(6*time.Second, "/system/bin/cmd", "wifi", "stop-softap")
+				time.Sleep(400 * time.Millisecond)
+			}
+			rc, out, errStr := startSoftApWithParams(ssid, sec, effectivePass, band, hidden)
+			if rc != 0 {
+				// Fallback to tethering start so hotspot is never left down
+				rc2, out2, err2 := runAndroidCmd(10*time.Second, "/system/bin/cmd", "connectivity", "tethering", "wifi", "start")
+				if rc2 != 0 {
+					return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out+"\n"+err2+"\n"+out2, "应用热点配置失败")}
+				}
+				applyWarn = "热点已启动（部分参数需在系统个人热点页同步）"
+			}
+		} else if hasEnabled && wantEnabled {
+			res := b.handleHotspotSet(true)
+			if ok, _ := res["ok"].(bool); !ok {
+				return res
+			}
+		}
+	}
+
+	invalidateHotspotCache()
+	time.Sleep(300 * time.Millisecond)
+	b.syncHotspotFiles()
+	resp := map[string]any{
+		"ok":     true,
+		"saved":  true,
+		"config": b.handleHotspotConfigGet(),
+	}
+	if applyWarn != "" {
+		resp["note"] = applyWarn
+	}
+	return resp
+}
+
+func (b *BridgeServer) handleHotspotKick(mac string) map[string]any {
+	m := strings.ToLower(strings.TrimSpace(mac))
+	if !isUnicastPeerMac(m) {
+		return map[string]any{"ok": false, "error": "无效的客户端 MAC 地址"}
+	}
+	rt := detectHotspotRuntime()
+	if !rt.Active || rt.Iface == "" {
+		return map[string]any{"ok": false, "error": "当前热点未运行"}
+	}
+	rc, out, errStr := runAndroidCmd(5*time.Second, findHostIwBin(), "dev", rt.Iface, "station", "del", m)
+	if rc != 0 {
+		return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "踢出客户端失败")}
+	}
+	return map[string]any{"ok": true, "kicked": m, "iface": rt.Iface}
+}
+
+func escapeWifiQRField(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `;`, `\;`, `,`, `\,`, `:`, `\:`, `"`, `\"`)
+	return r.Replace(s)
+}
+
+func (b *BridgeServer) handleHotspotQR() map[string]any {
+	cfg := b.handleHotspotConfigGet()
+	ssid := jsonStr(cfg["ssid"])
+	if ssid == "" {
+		return map[string]any{"ok": false, "error": "未读取到热点 SSID，请先开启或配置热点"}
+	}
+	sec := normalizeHotspotSecurity(jsonStr(cfg["security"]))
+	pass := jsonStr(cfg["passphrase"])
+	hidden, _ := cfg["hidden"].(bool)
+
+	qrType := "WPA"
+	if sec == "open" {
+		qrType = "nopass"
+		pass = ""
+	} else if sec == "wpa3" {
+		qrType = "SAE"
+	}
+	hiddenFlag := ""
+	if hidden {
+		hiddenFlag = "H:true;"
+	}
+	payload := fmt.Sprintf("WIFI:T:%s;S:%s;P:%s;%s;", qrType, escapeWifiQRField(ssid), escapeWifiQRField(pass), hiddenFlag)
+	return map[string]any{
+		"ok":       true,
+		"ssid":     ssid,
+		"security": sec,
+		"hidden":   hidden,
+		"payload":  payload,
+		"qr_text":  payload,
+	}
 }
 
 func (b *BridgeServer) handleHotspotIdleGet() map[string]any {
@@ -594,7 +972,9 @@ func (b *BridgeServer) handleHotspotIdleSet(raw any) map[string]any {
 		return map[string]any{"ok": false, "error": "空闲关闭时间需为 0（关闭）或 5–120 分钟"}
 	}
 	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "hotspot-idle.json"), map[string]any{"minutes": mins})
+	idleMu.Lock()
 	idleLastActiveAt = time.Now()
+	idleMu.Unlock()
 	return map[string]any{"ok": true, "minutes": mins, "enabled": mins > 0}
 }
 
@@ -615,26 +995,51 @@ func (b *BridgeServer) tickHotspotIdle() {
 	}
 	mins := jsonInt(saved["minutes"], 0)
 	if mins <= 0 || isExternalPower() {
+		idleMu.Lock()
 		idleLastActiveAt = time.Now()
+		idleMu.Unlock()
 		return
 	}
 	rt := detectHotspotRuntime()
 	if !rt.Active {
+		idleMu.Lock()
 		idleLastActiveAt = time.Now()
+		idleMu.Unlock()
 		return
 	}
 	stations, _ := parseAndroidHotspotClients(rt.Iface)
 	if len(stations) > 0 {
+		idleMu.Lock()
 		idleLastActiveAt = time.Now()
+		idleMu.Unlock()
 		return
 	}
-	if time.Since(idleLastActiveAt) >= time.Duration(mins)*time.Minute {
+	idleMu.Lock()
+	elapsed := time.Since(idleLastActiveAt)
+	idleMu.Unlock()
+	if elapsed >= time.Duration(mins)*time.Minute {
+		_, _, _ = runAndroidCmd(10*time.Second, "/system/bin/cmd", "connectivity", "tethering", "wifi", "stop")
 		_, _, _ = runAndroidCmd(10*time.Second, "/system/bin/cmd", "wifi", "stop-softap")
+		invalidateHotspotCache()
+		idleMu.Lock()
 		idleLastActiveAt = time.Now()
+		idleMu.Unlock()
 	}
 }
 
-// ---------- SMS (Android mmssms.db read-only via container sqlite3 + service call isms) ----------
+// ---------- SMS (Android user_de mmssms.db + native QMI WMS 0x05 send + content delete) ----------
+
+func resolveSmsDBPath() string {
+	for _, p := range []string{
+		"/data/user_de/0/com.android.providers.telephony/databases/mmssms.db",
+		"/data/data/com.android.providers.telephony/databases/mmssms.db",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "/data/user_de/0/com.android.providers.telephony/databases/mmssms.db"
+}
 
 func formatIsoTS(sec int64) string {
 	if sec <= 0 {
@@ -655,11 +1060,11 @@ func smsRowToDict(r map[string]any, slot int) map[string]any {
 		sec = dateMs
 	}
 	readFlag := jsonInt(r["read"], 1)
-	dir := "in"
+	dir := "mt"
 	status := "read"
 	state := "received"
 	if msgType != 1 {
-		dir = "out"
+		dir = "mo"
 		if msgType == 5 {
 			status = "undeliv"
 			state = "undelivered"
@@ -691,7 +1096,7 @@ func smsRowToDict(r map[string]any, slot int) map[string]any {
 }
 
 func (b *BridgeServer) slotSubIDFilter(slot int) string {
-	simInfo := readSimInfoFromDB(b.baseDir)
+	_, simInfo := readSimInfoFromDB(b.baseDir)
 	var ids []string
 	for subID, info := range simInfo {
 		if info.Slot == slot {
@@ -712,8 +1117,9 @@ func (b *BridgeServer) handleSmsList(slot, page int) map[string]any {
 	if page < 1 {
 		page = 1
 	}
+	dbPath := resolveSmsDBPath()
 	where := b.slotSubIDFilter(slot)
-	cntRows, err := runContainerSQLiteJSON(b.baseDir, smsDBPath,
+	cntRows, err := runContainerSQLiteJSON(b.baseDir, dbPath,
 		fmt.Sprintf("SELECT COUNT(*) AS total, SUM(CASE WHEN type=1 AND read=0 THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(_id),0) AS max_id FROM sms WHERE %s;", where))
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
@@ -732,7 +1138,7 @@ func (b *BridgeServer) handleSmsList(slot, page int) map[string]any {
 		page = pages
 	}
 	offset := (page - 1) * smsPageSize
-	rows, err := runContainerSQLiteJSON(b.baseDir, smsDBPath,
+	rows, err := runContainerSQLiteJSON(b.baseDir, dbPath,
 		fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE %s ORDER BY _id DESC LIMIT %d OFFSET %d;", where, smsPageSize, offset))
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
@@ -755,7 +1161,7 @@ func (b *BridgeServer) handleSmsList(slot, page int) map[string]any {
 }
 
 func (b *BridgeServer) handleSmsShow(slot, msgID int) map[string]any {
-	rows, err := runContainerSQLiteJSON(b.baseDir, smsDBPath,
+	rows, err := runContainerSQLiteJSON(b.baseDir, resolveSmsDBPath(),
 		fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE _id=%d LIMIT 1;", msgID))
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
@@ -767,8 +1173,9 @@ func (b *BridgeServer) handleSmsShow(slot, msgID int) map[string]any {
 }
 
 func (b *BridgeServer) handleSmsSync(slot, afterID int) map[string]any {
+	dbPath := resolveSmsDBPath()
 	where := b.slotSubIDFilter(slot)
-	cntRows, err := runContainerSQLiteJSON(b.baseDir, smsDBPath,
+	cntRows, err := runContainerSQLiteJSON(b.baseDir, dbPath,
 		fmt.Sprintf("SELECT COUNT(*) AS total, SUM(CASE WHEN type=1 AND read=0 THEN 1 ELSE 0 END) AS unread, COALESCE(MAX(_id),0) AS max_id FROM sms WHERE %s AND type=1;", where))
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
@@ -786,7 +1193,7 @@ func (b *BridgeServer) handleSmsSync(slot, afterID int) map[string]any {
 	} else {
 		q = fmt.Sprintf("SELECT _id, address, body, date, type, read, sub_id FROM sms WHERE %s AND type=1 AND _id>%d ORDER BY _id ASC LIMIT 50;", where, afterID)
 	}
-	rows, err := runContainerSQLiteJSON(b.baseDir, smsDBPath, q)
+	rows, err := runContainerSQLiteJSON(b.baseDir, dbPath, q)
 	if err != nil {
 		return map[string]any{"ok": false, "error": fmt.Sprintf("sms db error: %v", err)}
 	}
@@ -813,45 +1220,93 @@ func (b *BridgeServer) handleSmsSync(slot, afterID int) map[string]any {
 	}
 }
 
+func isBinderParcelOK(out string) bool {
+	if strings.Contains(out, "Exception") || strings.Contains(out, "Error") {
+		return false
+	}
+	if m := reParcelFirstWord.FindStringSubmatch(out); m != nil {
+		return m[1] == "00000000"
+	}
+	return false
+}
+
 func (b *BridgeServer) handleSmsSend(slot int, num, text string) map[string]any {
 	num = strings.TrimSpace(num)
-	if num == "" || len(num) > 32 || !regexp.MustCompile(`^[+0-9#*]+$`).MatchString(num) {
-		return map[string]any{"ok": false, "error": "号码格式无效"}
+	if num == "" || len(num) > 32 || !regexp.MustCompile(`^[+0-9]+$`).MatchString(num) {
+		return map[string]any{"ok": false, "error": "号码格式无效（仅支持数字和可选前导 +）"}
 	}
-	if strings.TrimSpace(text) == "" || len(text) > 1000 {
-		return map[string]any{"ok": false, "error": "短信内容无效"}
+	if strings.TrimSpace(text) == "" || len([]rune(text)) > 670 {
+		return map[string]any{"ok": false, "error": "短信内容为空或超出最大长度"}
 	}
-	// Android 15/16 `service call isms 5 i32 <subId> s16 "com.android.shell" s16 "null" s16 <dest> s16 "null" s16 <text> s16 "null" s16 "null" i32 0 i64 0`
+
 	s := readAndroidModemSnap(b.baseDir, false)
 	subID := s.Phones[slot].SubID
 	if subID <= 0 {
 		subID = slot + 1
 	}
+
+	// 1. Primary: native Qualcomm QMI WMS (0x05) direct 3GPP PDU send (supports dual-SIM, GSM-7, UCS-2 & UDH concat).
+	qmiErr := sendSmsViaQmiWms(slot, num, text)
+	if qmiErr == nil {
+		// Best-effort record into Android Telephony sent box so both system SMS app & LuCI inbox show the sent message
+		nowMs := time.Now().UnixMilli()
+		_, _, _ = runAndroidCmd(4*time.Second, "/system/bin/content", "insert",
+			"--uri", "content://sms/sent",
+			"--bind", "address:s:"+num,
+			"--bind", "body:s:"+text,
+			"--bind", fmt.Sprintf("sub_id:i:%d", subID),
+			"--bind", "read:i:1",
+			"--bind", "seen:i:1",
+			"--bind", "type:i:2",
+			"--bind", fmt.Sprintf("date:l:%d", nowMs))
+		return map[string]any{"ok": true, "method": "qmi-wms", "reply": "sent"}
+	}
+
+	// 2. Fallback: Binder ISMS with proper null markers (only accept zero exception code in Parcel word 0)
 	rc, out, errStr := runAndroidCmd(15*time.Second, "/system/bin/service", "call", "isms", "5",
 		"i32", strconv.Itoa(subID),
 		"s16", "com.android.shell",
-		"s16", "null",
+		"null",
 		"s16", num,
-		"s16", "null",
+		"null",
 		"s16", text,
-		"s16", "null",
-		"s16", "null",
+		"i32", "0",
+		"i32", "0",
 		"i32", "0",
 		"i64", "0")
-	if rc != 0 || strings.Contains(out, "Exception") {
-		return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "Android ISMS 发送失败，请直接在系统短信应用发送")}
+	if rc == 0 && isBinderParcelOK(out) {
+		return map[string]any{"ok": true, "method": "android-isms", "reply": "queued"}
 	}
-	return map[string]any{"ok": true, "reply": "queued"}
+	return map[string]any{
+		"ok":    false,
+		"error": fmt.Sprintf("短信发送失败（QMI WMS: %v；ISMS 回退: %s）", qmiErr, lastLine(errStr+"\n"+out, "Binder 返回异常")),
+	}
 }
 
-func (b *BridgeServer) handleSmsDelete() map[string]any {
-	return map[string]any{"ok": false, "error": "为保护原厂短信库完整性，请在系统短信应用中删除"}
+func (b *BridgeServer) handleSmsDelete(msgID int) map[string]any {
+	if msgID <= 0 {
+		return map[string]any{"ok": false, "error": "无效的短信 ID"}
+	}
+	uri := fmt.Sprintf("content://sms/%d", msgID)
+	rc, out, errStr := runAndroidCmd(6*time.Second, "/system/bin/content", "delete", "--uri", uri)
+	if rc != 0 {
+		return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "删除系统短信失败")}
+	}
+	return map[string]any{"ok": true, "deleted": msgID}
 }
 
-// ---------- TTL (Android iptables / ip6tables mangle table) ----------
+// ---------- TTL (Android iptables / ip6tables mangle table, IPv6 NDP safe) ----------
 
 func (b *BridgeServer) ttlStatePath() string {
 	return filepath.Join(b.stateDir(), "ttl.json")
+}
+
+func isTTLChainLive() bool {
+	if _, err := os.Stat(iptablesBin); err != nil {
+		return false
+	}
+	rc, _, _ := runAndroidCmd(3*time.Second, iptablesBin, "-w", "-t", "mangle", "-C", "POSTROUTING", "-j", ttlChainName)
+	return rc == 0
 }
 
 func applyTTLIptables(val *int) error {
@@ -878,9 +1333,12 @@ func applyTTLIptables(val *int) error {
 	if rc != 0 {
 		return fmt.Errorf("iptables hook failed: %s", lastLine(errStr+"\n"+out, "failed"))
 	}
-	// IPv6 Hop Limit (best effort)
+	// IPv6 Hop Limit (CRITICAL: exempt ICMPv6 NDP types 133-136 which RFC 4861 requires Hop Limit == 255!)
 	if _, err := os.Stat(ip6tablesBin); err == nil {
 		_, _, _ = runAndroidCmd(4*time.Second, ip6tablesBin, "-w", "-t", "mangle", "-N", ttlChainName)
+		for _, icmpType := range []string{"133", "134", "135", "136"} {
+			_, _, _ = runAndroidCmd(3*time.Second, ip6tablesBin, "-w", "-t", "mangle", "-A", ttlChainName, "-p", "ipv6-icmp", "--icmpv6-type", icmpType, "-j", "RETURN")
+		}
 		rc6, _, _ := runAndroidCmd(4*time.Second, ip6tablesBin, "-w", "-t", "mangle", "-A", ttlChainName, "-o", "rmnet_data+", "-j", "HL", "--hl-set", n)
 		if rc6 == 0 {
 			_, _, _ = runAndroidCmd(4*time.Second, ip6tablesBin, "-w", "-t", "mangle", "-I", "POSTROUTING", "1", "-j", ttlChainName)
@@ -893,15 +1351,19 @@ func (b *BridgeServer) handleTTLGet() map[string]any {
 	saved := readJSONMap(b.ttlStatePath())
 	enabled := 0
 	var val any
+	live := isTTLChainLive()
 	if saved != nil && saved["enabled"] == true {
 		if v := jsonInt(saved["value"], 0); v >= 1 && v <= 255 {
-			enabled = 1
+			if live {
+				enabled = 1
+			}
 			val = v
 		}
 	}
 	return map[string]any{
 		"ok":         1,
 		"enabled":    enabled,
+		"live":       live,
 		"value":      val,
 		"backend":    "iptables",
 		"mode":       "egress",
@@ -937,15 +1399,34 @@ func (b *BridgeServer) handleTTLSet(raw any) map[string]any {
 
 // ---------- Network Performance (TCP congestion control) & Acceleration ----------
 
+func (b *BridgeServer) ensureNetperfBaseline() (string, string) {
+	basePath := filepath.Join(b.stateDir(), "netperf-baseline.json")
+	if m := readJSONMap(basePath); m != nil {
+		alg := nonEmpty(jsonStr(m["algorithm"]), "cubic")
+		qd := nonEmpty(jsonStr(m["qdisc"]), "pfifo_fast")
+		return alg, qd
+	}
+	alg := nonEmpty(readTrim("/proc/sys/net/ipv4/tcp_congestion_control"), "cubic")
+	qd := nonEmpty(readTrim("/proc/sys/net/core/default_qdisc"), "pfifo_fast")
+	_ = writeJSONAtomic(basePath, map[string]any{"algorithm": alg, "qdisc": qd})
+	return alg, qd
+}
+
 func (b *BridgeServer) handleNetperfGet() map[string]any {
+	defAlg, defQdisc := b.ensureNetperfBaseline()
 	curAlg := readTrim("/proc/sys/net/ipv4/tcp_congestion_control")
 	curQdisc := readTrim("/proc/sys/net/core/default_qdisc")
 	avail := strings.Fields(readTrim("/proc/sys/net/ipv4/tcp_available_congestion_control"))
+	if avail == nil {
+		avail = []string{}
+	}
 	saved := readJSONMap(filepath.Join(b.stateDir(), "netperf.json"))
 	sel := "default"
-	if saved != nil && jsonStr(saved["algorithm"]) != "" {
+	if saved != nil && jsonStr(saved["selection"]) != "" {
+		sel = jsonStr(saved["selection"])
+	} else if saved != nil && jsonStr(saved["algorithm"]) != "" {
 		sel = jsonStr(saved["algorithm"])
-	} else if curAlg == "bbr" || curAlg == "cubic" {
+	} else if curAlg != "" && curAlg != defAlg {
 		sel = curAlg
 	}
 	return map[string]any{
@@ -955,33 +1436,45 @@ func (b *BridgeServer) handleNetperfGet() map[string]any {
 		"current":   curAlg,
 		"qdisc":     curQdisc,
 		"selection": sel,
-		"defaults":  map[string]any{"algorithm": "cubic", "qdisc": "pfifo_fast"},
+		"defaults":  map[string]any{"algorithm": defAlg, "qdisc": defQdisc},
 	}
 }
 
 func (b *BridgeServer) handleNetperfSet(raw any) map[string]any {
-	alg := strings.ToLower(strings.TrimSpace(jsonStr(raw)))
-	if alg == "default" {
-		alg = "cubic"
+	defAlg, defQdisc := b.ensureNetperfBaseline()
+	sel := strings.ToLower(strings.TrimSpace(jsonStr(raw)))
+	if sel == "" {
+		return map[string]any{"ok": false, "error": "invalid_algorithm"}
+	}
+	targetAlg := sel
+	targetQdisc := ""
+	if sel == "default" {
+		targetAlg = defAlg
+		targetQdisc = defQdisc
+	} else if sel == "bbr" {
+		targetQdisc = "fq"
 	}
 	avail := strings.Fields(readTrim("/proc/sys/net/ipv4/tcp_available_congestion_control"))
 	found := false
 	for _, a := range avail {
-		if a == alg {
+		if a == targetAlg {
 			found = true
 			break
 		}
 	}
 	if !found {
-		return map[string]any{"ok": false, "error": "内核不支持该拥塞控制算法: " + alg}
+		return map[string]any{"ok": false, "error": "unsupported_algorithm", "detail": "内核不支持该拥塞控制算法: " + targetAlg}
 	}
-	if alg == "bbr" {
-		_ = os.WriteFile("/proc/sys/net/core/default_qdisc", []byte("fq\n"), 0o644)
+	if targetQdisc != "" {
+		_ = os.WriteFile("/proc/sys/net/core/default_qdisc", []byte(targetQdisc+"\n"), 0o644)
 	}
-	if err := os.WriteFile("/proc/sys/net/ipv4/tcp_congestion_control", []byte(alg+"\n"), 0o644); err != nil {
-		return map[string]any{"ok": false, "error": err.Error()}
+	if err := os.WriteFile("/proc/sys/net/ipv4/tcp_congestion_control", []byte(targetAlg+"\n"), 0o644); err != nil {
+		return map[string]any{"ok": false, "error": "write_failed", "detail": err.Error()}
 	}
-	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "netperf.json"), map[string]any{"algorithm": alg})
+	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "netperf.json"), map[string]any{
+		"selection": sel,
+		"algorithm": targetAlg,
+	})
 	return b.handleNetperfGet()
 }
 
@@ -1002,7 +1495,22 @@ func detectClashMihomoPids() []int {
 			}
 		}
 	}
+	sort.Ints(pids)
 	return pids
+}
+
+func detectMetaModulePresent() bool {
+	for _, p := range []string{
+		"/data/adb/modules/Surfing",
+		"/data/adb/modules/box_for_root",
+		"/data/adb/box_bll",
+		"/data/adb/box",
+	} {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return len(detectClashMihomoPids()) > 0
 }
 
 // setProcessAffinity binds a process and all its threads (/proc/<pid>/task/*) to a CPU bitmask
@@ -1034,70 +1542,201 @@ func setProcessAffinity(pid int, mask uint64) int {
 	return applied
 }
 
-func applyHostRpsXps(enable bool) {
+func applyHostRpsXps(enable bool) int {
 	rpsVal := "0\n"
 	xpsVal := "0\n"
 	if enable {
 		rpsVal = "3f\n"
 		xpsVal = "10\n"
 	}
+	applied := 0
 	for _, pat := range []string{
 		"/sys/class/net/rmnet_data*/queues/rx-*/rps_cpus",
 		"/sys/class/net/wlan*/queues/rx-*/rps_cpus",
 		"/sys/class/net/swlan*/queues/rx-*/rps_cpus",
+		"/sys/class/net/ap*/queues/rx-*/rps_cpus",
 	} {
 		matches, _ := filepath.Glob(pat)
 		for _, p := range matches {
-			_ = os.WriteFile(p, []byte(rpsVal), 0o644)
+			if err := os.WriteFile(p, []byte(rpsVal), 0o644); err == nil {
+				applied++
+			}
 		}
 	}
 	for _, pat := range []string{
 		"/sys/class/net/wlan*/queues/tx-*/xps_cpus",
 		"/sys/class/net/swlan*/queues/tx-*/xps_cpus",
+		"/sys/class/net/ap*/queues/tx-*/xps_cpus",
 	} {
 		matches, _ := filepath.Glob(pat)
 		for _, p := range matches {
-			_ = os.WriteFile(p, []byte(xpsVal), 0o644)
+			if err := os.WriteFile(p, []byte(xpsVal), 0o644); err == nil {
+				applied++
+			}
 		}
 	}
+	return applied
 }
 
-func applyMihomoBigCore(enable bool) {
+func applyMihomoBigCore(enable bool) int {
 	mask := uint64(0xff) // CPU0..7 default
 	if enable {
 		mask = uint64(0xc0) // CPU6 + CPU7 Oryon Prime cores
 	}
+	total := 0
 	for _, pid := range detectClashMihomoPids() {
-		setProcessAffinity(pid, mask)
+		total += setProcessAffinity(pid, mask)
+	}
+	return total
+}
+
+func listAccelFlowDevices() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return []string{}
+	}
+	var out []string
+	for _, ifc := range ifaces {
+		n := ifc.Name
+		if strings.HasPrefix(n, "rmnet_data") || strings.HasPrefix(n, "swlan") || strings.HasPrefix(n, "ap") || n == "wlan0" {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func probeNftFlowtableSupport() (bool, string) {
+	nftProbeOnce.Do(func() {
+		for _, p := range []string{"/system/bin/nft", "/vendor/bin/nft", "/usr/sbin/nft"} {
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				nftBinPath = p
+				break
+			}
+		}
+		if nftBinPath == "" {
+			nftFlowSupported = false
+			return
+		}
+		// Dry-run create/delete a temporary flowtable on lo to verify kernel CONFIG_NF_FLOW_TABLE support
+		testTbl := "bixi_flow_probe"
+		_, _, _ = runAndroidCmd(3*time.Second, nftBinPath, "delete", "table", "inet", testTbl)
+		script := fmt.Sprintf("add table inet %s; add flowtable inet %s f { hook ingress priority 0; devices = { lo }; };", testTbl, testTbl)
+		rc, _, _ := runAndroidCmd(4*time.Second, nftBinPath, script)
+		_, _, _ = runAndroidCmd(3*time.Second, nftBinPath, "delete", "table", "inet", testTbl)
+		nftFlowSupported = (rc == 0)
+	})
+	return nftFlowSupported, nftBinPath
+}
+
+func isAccelNftTablePresent() bool {
+	supported, bin := probeNftFlowtableSupport()
+	if !supported || bin == "" {
+		return false
+	}
+	rc, _, _ := runAndroidCmd(3*time.Second, bin, "list", "table", "inet", accelNftTbl)
+	return rc == 0
+}
+
+func applyNftFlowtable(enable bool) error {
+	supported, bin := probeNftFlowtableSupport()
+	if !supported || bin == "" {
+		if !enable {
+			return nil
+		}
+		return fmt.Errorf("当前 Android GKI 内核未启用 nftables flowtable，由高通 IPA / eBPF 硬件通道自动加速")
+	}
+	_, _, _ = runAndroidCmd(3*time.Second, bin, "delete", "table", "inet", accelNftTbl)
+	if !enable {
+		return nil
+	}
+	devs := listAccelFlowDevices()
+	if len(devs) == 0 {
+		return fmt.Errorf("未检测到可用于 flowtable 的网络接口")
+	}
+	script := fmt.Sprintf(
+		"add table inet %s; "+
+			"add flowtable inet %s f { hook ingress priority 0; devices = { %s }; }; "+
+			"add chain inet %s forward { type filter hook forward priority 0; policy accept; }; "+
+			"add rule inet %s forward ip protocol { tcp, udp } flow add @f; "+
+			"add rule inet %s forward ip6 nexthdr { tcp, udp } flow add @f;",
+		accelNftTbl, accelNftTbl, strings.Join(devs, ", "), accelNftTbl, accelNftTbl, accelNftTbl,
+	)
+	rc, out, errStr := runAndroidCmd(5*time.Second, bin, script)
+	if rc != 0 {
+		return fmt.Errorf("启用 nft flowtable 失败: %s", lastLine(errStr+"\n"+out, "nft error"))
+	}
+	return nil
+}
+
+func (b *BridgeServer) syncAccelRuntime() {
+	saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json"))
+	if saved == nil {
+		return
+	}
+	if v, ok := saved["irq_rps"].(bool); ok && v {
+		applyHostRpsXps(true)
+	}
+	if v, ok := saved["mihomo_bigcore"].(bool); ok && v {
+		applyMihomoBigCore(true)
+	}
+	if flowWant, ok := saved["flow_offload"].(bool); ok && flowWant {
+		supported, _ := probeNftFlowtableSupport()
+		if supported {
+			mihomoActive := len(detectClashMihomoPids()) > 0
+			tablePresent := isAccelNftTablePresent()
+			if mihomoActive && tablePresent {
+				_ = applyNftFlowtable(false)
+			} else if !mihomoActive && !tablePresent {
+				_ = applyNftFlowtable(true)
+			}
+		}
 	}
 }
 
 func (b *BridgeServer) handleAccelGet() map[string]any {
 	saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json"))
-	en, irqRps, bigCore := false, false, false
+	en, flowWant, irqRps, bigCore := false, false, false, false
 	if saved != nil {
 		en, _ = saved["enabled"].(bool)
+		flowWant, _ = saved["flow_offload"].(bool)
 		irqRps, _ = saved["irq_rps"].(bool)
 		bigCore, _ = saved["mihomo_bigcore"].(bool)
 	}
-	if irqRps || bigCore {
+	flowSupported, _ := probeNftFlowtableSupport()
+	if !flowSupported {
+		flowWant = false
+	}
+	if flowWant || irqRps || bigCore {
 		en = true
 	}
-	mihomo := len(detectClashMihomoPids()) > 0
+	mihomoPids := detectClashMihomoPids()
+	if mihomoPids == nil {
+		mihomoPids = []int{}
+	}
+	mihomo := len(mihomoPids) > 0
+	flowPaused := flowSupported && flowWant && mihomo
+	tablePresent := isAccelNftTablePresent()
+	flowActive := flowSupported && flowWant && !mihomo && tablePresent
+	devs := listAccelFlowDevices()
+
 	return map[string]any{
-		"ok":                    true,
-		"supported":             true,
-		"enabled":               en,
-		"flow_offload":          false,
-		"irq_rps":               irqRps,
-		"mihomo_bigcore":        bigCore,
-		"flow_active":           false,
-		"flow_table_present":    false,
-		"flow_paused_for_mihomo": mihomo,
-		"mihomo_active":         mihomo,
-		"meta_present":          false,
-		"flow_devices":          []string{"rmnet_data0", "rmnet_data1", "rmnet_data2", "rmnet_data3", "wlan0"},
-		"irq_masks":             map[string]string{"ipa": "0x20", "rps": "0x3f", "xps_wlan": "0x10"},
+		"ok":                      true,
+		"supported":               true,
+		"enabled":                 en,
+		"flow_offload_supported":  flowSupported,
+		"flow_offload":            flowWant,
+		"irq_rps":                 irqRps,
+		"mihomo_bigcore":          bigCore,
+		"flow_active":             flowActive,
+		"flow_table_present":      tablePresent,
+		"flow_paused_for_mihomo":  flowPaused,
+		"mihomo_active":           mihomo,
+		"mihomo_pids":             mihomoPids,
+		"mihomo_affinity_applied": bigCore && mihomo,
+		"meta_present":            detectMetaModulePresent(),
+		"flow_devices":            devs,
+		"irq_masks":               map[string]string{"rps": "0x3f", "xps_wlan": "0x10", "mihomo_prime": "0xc0"},
 	}
 }
 
@@ -1106,28 +1745,55 @@ func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
 	if saved == nil {
 		saved = map[string]any{"enabled": false, "flow_offload": false, "irq_rps": false, "mihomo_bigcore": false}
 	}
+	prevFlow, _ := saved["flow_offload"].(bool)
 	prevIrq, _ := saved["irq_rps"].(bool)
 	prevBig, _ := saved["mihomo_bigcore"].(bool)
-	for _, k := range []string{"enabled", "irq_rps", "mihomo_bigcore"} {
+	for _, k := range []string{"enabled", "flow_offload", "irq_rps", "mihomo_bigcore"} {
 		if v, ok := req[k].(bool); ok {
 			saved[k] = v
 		}
 	}
+	flowWant, _ := saved["flow_offload"].(bool)
 	irqRps, _ := saved["irq_rps"].(bool)
 	bigCore, _ := saved["mihomo_bigcore"].(bool)
-	// Sub-toggles operate independently in LuCI UI; keep master enabled in sync.
-	saved["enabled"] = irqRps || bigCore
-	if _, hasIrq := req["irq_rps"]; hasIrq || irqRps != prevIrq || req["enabled"] != nil {
-		applyHostRpsXps(irqRps)
+
+	flowSupported, _ := probeNftFlowtableSupport()
+	if flowWant && !flowSupported {
+		saved["flow_offload"] = false
+		flowWant = false
+		if _, explicitFlow := req["flow_offload"]; explicitFlow {
+			return map[string]any{
+				"ok":    false,
+				"error": "当前内核不支持 nftables flowtable，宿主机已由高通 IPA / eBPF 硬件通道接管",
+			}
+		}
 	}
+
+	saved["enabled"] = flowWant || irqRps || bigCore
+	if _, hasFlow := req["flow_offload"]; hasFlow || flowWant != prevFlow || req["enabled"] != nil {
+		mihomoActive := len(detectClashMihomoPids()) > 0
+		if flowSupported {
+			if err := applyNftFlowtable(flowWant && !mihomoActive); err != nil && flowWant && !mihomoActive {
+				return map[string]any{"ok": false, "error": err.Error()}
+			}
+		}
+	}
+	rpsApplied := 0
+	if _, hasIrq := req["irq_rps"]; hasIrq || irqRps != prevIrq || req["enabled"] != nil {
+		rpsApplied = applyHostRpsXps(irqRps)
+	}
+	bigThreads := 0
 	if _, hasBig := req["mihomo_bigcore"]; hasBig || bigCore != prevBig || req["enabled"] != nil {
-		applyMihomoBigCore(bigCore)
+		bigThreads = applyMihomoBigCore(bigCore)
 	}
 	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "accel.json"), saved)
-	return b.handleAccelGet()
+	res := b.handleAccelGet()
+	res["rps_applied"] = rpsApplied
+	res["mihomo_threads_bound"] = bigThreads
+	return res
 }
 
-// ---------- CPU Frequency Policies & Core Hotplug ----------
+// ---------- CPU Frequency Policies, Thermal Zones & Core Hotplug ----------
 
 func readCpuPolicies() []map[string]any {
 	root := filepath.Join(cpuSysDir, "cpufreq")
@@ -1137,13 +1803,16 @@ func readCpuPolicies() []map[string]any {
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 	rePol := regexp.MustCompile(`^policy[0-9]+$`)
-	var out []map[string]any
+	out := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || !rePol.MatchString(e.Name()) {
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
 		govs := strings.Fields(readTrim(filepath.Join(dir, "scaling_available_governors")))
+		if govs == nil {
+			govs = []string{}
+		}
 		gov := readTrim(filepath.Join(dir, "scaling_governor"))
 		cpus := readTrim(filepath.Join(dir, "related_cpus"))
 		if cpus == "" {
@@ -1154,7 +1823,7 @@ func readCpuPolicies() []map[string]any {
 		hmn, okHmn := readIntOpt(filepath.Join(dir, "cpuinfo_min_freq"))
 		hmx, okHmx := readIntOpt(filepath.Join(dir, "cpuinfo_max_freq"))
 		cur, okCur := readIntOpt(filepath.Join(dir, "scaling_cur_freq"))
-		var freqs []int
+		freqs := []int{}
 		for _, tok := range strings.Fields(readTrim(filepath.Join(dir, "scaling_available_frequencies"))) {
 			if f, err := strconv.Atoi(tok); err == nil {
 				freqs = append(freqs, f)
@@ -1184,13 +1853,105 @@ func readCpuPolicies() []map[string]any {
 	return out
 }
 
+func readThermalZones() []map[string]any {
+	entries, err := os.ReadDir("/sys/class/thermal")
+	if err != nil {
+		return []map[string]any{}
+	}
+	reZone := regexp.MustCompile(`^thermal_zone([0-9]+)$`)
+	type zoneItem struct {
+		num  int
+		id   string
+		typ  string
+		temp int
+	}
+	var items []zoneItem
+	for _, e := range entries {
+		m := reZone.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		dir := filepath.Join("/sys/class/thermal", e.Name())
+		typ := readTrim(filepath.Join(dir, "type"))
+		if typ == "" {
+			continue
+		}
+		t, ok := readIntOpt(filepath.Join(dir, "temp"))
+		if !ok || t <= 0 || t > 130000 {
+			continue
+		}
+		// Normalize °C vs m°C
+		tempMc := t
+		if t < 150 {
+			tempMc = t * 1000
+		}
+		if tempMc < 5000 || tempMc > 125000 {
+			continue
+		}
+		low := strings.ToLower(typ)
+		keep := strings.Contains(low, "cpu") || strings.Contains(low, "soc") ||
+			strings.Contains(low, "gpu") || strings.Contains(low, "skin") ||
+			strings.Contains(low, "battery") || strings.Contains(low, "modem") ||
+			strings.Contains(low, "wlan") || strings.Contains(low, "wifi") ||
+			strings.Contains(low, "pmic") || strings.Contains(low, "ddr") ||
+			strings.Contains(low, "ufs") || strings.Contains(low, "shell")
+		if !keep {
+			continue
+		}
+		num, _ := strconv.Atoi(m[1])
+		items = append(items, zoneItem{num: num, id: e.Name(), typ: typ, temp: tempMc})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].num < items[j].num })
+	if len(items) > 24 {
+		items = items[:24]
+	}
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
+		out = append(out, map[string]any{
+			"id":       it.id,
+			"name":     it.typ,
+			"type":     it.typ,
+			"temp":     it.temp,
+			"temp_c":   float64(it.temp) / 1000.0,
+			"writable": false,
+			"trips":    []any{},
+			"cooling":  []any{},
+		})
+	}
+	return out
+}
+
+func (b *BridgeServer) captureCpuBaseline() {
+	cpuBaselineOnce.Do(func() {
+		basePath := filepath.Join(b.stateDir(), "cpu-baseline.json")
+		if readJSONMap(basePath) != nil {
+			return
+		}
+		policies := readCpuPolicies()
+		if len(policies) == 0 {
+			return
+		}
+		changes := make([]map[string]any, 0, len(policies))
+		for _, p := range policies {
+			changes = append(changes, map[string]any{
+				"id":       p["id"],
+				"governor": p["governor"],
+				"min":      p["min"],
+				"max":      p["max"],
+			})
+		}
+		_ = writeJSONAtomic(basePath, map[string]any{"changes": changes})
+	})
+}
+
 func (b *BridgeServer) handleCpuGet() map[string]any {
+	b.captureCpuBaseline()
 	saved := readJSONMap(filepath.Join(b.stateDir(), "cpu.json"))
 	persist := saved != nil && saved["changes"] != nil
 	return map[string]any{
 		"ok":              1,
 		"policies":        readCpuPolicies(),
-		"zones":           []any{},
+		"zones":           readThermalZones(),
 		"persist":         persist,
 		"thermal_persist": false,
 	}
@@ -1218,35 +1979,69 @@ func applyCpuChanges(changes []any) error {
 		hmn := jsonInt(pol["hardware_min"], 0)
 		hmx := jsonInt(pol["hardware_max"], 0)
 		if mn < hmn || mx > hmx || mn > mx {
-			return fmt.Errorf("频率范围超限")
+			return fmt.Errorf("策略 %s 频率范围超限 (%d..%d)", pid, mn, mx)
 		}
 		dir := filepath.Join(cpuSysDir, "cpufreq", pid)
 		curMax, _ := readIntOpt(filepath.Join(dir, "scaling_max_freq"))
+		var firstPath, secondPath string
+		var firstVal, secondVal int
 		if mn > curMax {
-			_ = os.WriteFile(filepath.Join(dir, "scaling_max_freq"), []byte(strconv.Itoa(mx)+"\n"), 0o644)
-			_ = os.WriteFile(filepath.Join(dir, "scaling_min_freq"), []byte(strconv.Itoa(mn)+"\n"), 0o644)
+			firstPath, firstVal = filepath.Join(dir, "scaling_max_freq"), mx
+			secondPath, secondVal = filepath.Join(dir, "scaling_min_freq"), mn
 		} else {
-			_ = os.WriteFile(filepath.Join(dir, "scaling_min_freq"), []byte(strconv.Itoa(mn)+"\n"), 0o644)
-			_ = os.WriteFile(filepath.Join(dir, "scaling_max_freq"), []byte(strconv.Itoa(mx)+"\n"), 0o644)
+			firstPath, firstVal = filepath.Join(dir, "scaling_min_freq"), mn
+			secondPath, secondVal = filepath.Join(dir, "scaling_max_freq"), mx
+		}
+		if err := os.WriteFile(firstPath, []byte(strconv.Itoa(firstVal)+"\n"), 0o644); err != nil {
+			return fmt.Errorf("写入 %s 失败: %w", filepath.Base(firstPath), err)
+		}
+		if err := os.WriteFile(secondPath, []byte(strconv.Itoa(secondVal)+"\n"), 0o644); err != nil {
+			return fmt.Errorf("写入 %s 失败: %w", filepath.Base(secondPath), err)
 		}
 		if gov != "" {
-			_ = os.WriteFile(filepath.Join(dir, "scaling_governor"), []byte(gov+"\n"), 0o644)
+			if err := os.WriteFile(filepath.Join(dir, "scaling_governor"), []byte(gov+"\n"), 0o644); err != nil {
+				return fmt.Errorf("写入调速器 %s 失败: %w", gov, err)
+			}
 		}
 	}
 	return nil
 }
 
 func (b *BridgeServer) handleCpuApply(payload any) map[string]any {
+	b.captureCpuBaseline()
 	m, ok := payload.(map[string]any)
 	if !ok {
 		return map[string]any{"ok": 0, "error": "CPU 配置无效"}
 	}
-	var changes []any
+	resetReq, _ := parseBoolArg(m["reset"])
 	if freq, ok := m["frequency"].(map[string]any); ok {
-		changes, _ = freq["changes"].([]any)
+		if r, has := parseBoolArg(freq["reset"]); has && r {
+			resetReq = true
+		}
 	}
-	if len(changes) == 0 {
-		changes, _ = m["changes"].([]any)
+
+	var changes []any
+	if resetReq {
+		if base := readJSONMap(filepath.Join(b.stateDir(), "cpu-baseline.json")); base != nil {
+			changes, _ = base["changes"].([]any)
+		}
+		if len(changes) == 0 {
+			for _, p := range readCpuPolicies() {
+				changes = append(changes, map[string]any{
+					"id":       p["id"],
+					"governor": p["governor"],
+					"min":      p["hardware_min"],
+					"max":      p["hardware_max"],
+				})
+			}
+		}
+	} else {
+		if freq, ok := m["frequency"].(map[string]any); ok {
+			changes, _ = freq["changes"].([]any)
+		}
+		if len(changes) == 0 {
+			changes, _ = m["changes"].([]any)
+		}
 	}
 	if len(changes) == 0 {
 		return map[string]any{"ok": 0, "error": "CPU 配置为空"}
@@ -1256,9 +2051,16 @@ func (b *BridgeServer) handleCpuApply(payload any) map[string]any {
 	if err := applyCpuChanges(changes); err != nil {
 		return map[string]any{"ok": 0, "error": err.Error()}
 	}
-	persist, _ := m["persist"].(bool)
-	if persist {
+	persist, hasPersist := parseBoolArg(m["persist"])
+	if !hasPersist {
+		persist, hasPersist = parseBoolArg(m["persistent"])
+	}
+	if resetReq {
+		_ = os.Remove(filepath.Join(b.stateDir(), "cpu.json"))
+	} else if persist {
 		_ = writeJSONAtomic(filepath.Join(b.stateDir(), "cpu.json"), map[string]any{"changes": changes})
+	} else if hasPersist {
+		_ = os.Remove(filepath.Join(b.stateDir(), "cpu.json"))
 	}
 	return b.handleCpuGet()
 }
@@ -1304,12 +2106,39 @@ func readCpuCores() []map[string]any {
 	return out
 }
 
+func applyCpuCoreList(rawCores []any) error {
+	// Online first, then offline (protect cpu0 unconditionally)
+	for _, wantOnline := range []bool{true, false} {
+		for _, item := range rawCores {
+			cm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			cid := jsonInt(cm["id"], -1)
+			on, _ := parseBoolArg(cm["online"])
+			if cid <= 0 || on != wantOnline {
+				continue
+			}
+			val := "0\n"
+			if on {
+				val = "1\n"
+			}
+			p := filepath.Join(cpuSysDir, fmt.Sprintf("cpu%d", cid), "online")
+			if err := os.WriteFile(p, []byte(val), 0o644); err != nil {
+				return fmt.Errorf("设置 cpu%d 在线状态失败: %w", cid, err)
+			}
+		}
+	}
+	return nil
+}
+
 func (b *BridgeServer) handleCpuCoresGet() map[string]any {
 	_, err := os.Stat(filepath.Join(b.stateDir(), "cpu-cores.json"))
 	return map[string]any{
 		"ok":         1,
 		"cores":      readCpuCores(),
 		"persistent": err == nil,
+		"persist":    err == nil,
 		"boot_error": "",
 	}
 }
@@ -1319,35 +2148,33 @@ func (b *BridgeServer) handleCpuCoresApply(payload any) map[string]any {
 	if !ok {
 		return map[string]any{"ok": 0, "error": "cpu_cores_invalid"}
 	}
-	rawCores, ok := m["cores"].([]any)
-	if !ok || len(rawCores) == 0 {
+	resetReq, _ := parseBoolArg(m["reset"])
+	var rawCores []any
+	if resetReq {
+		for _, c := range readCpuCores() {
+			if w, _ := c["writable"].(bool); w {
+				rawCores = append(rawCores, map[string]any{"id": c["id"], "online": true})
+			}
+		}
+	} else {
+		rawCores, _ = m["cores"].([]any)
+	}
+	if len(rawCores) == 0 {
 		return map[string]any{"ok": 0, "error": "cpu_cores_invalid"}
 	}
 	sysMu.Lock()
 	defer sysMu.Unlock()
-	// Online first, then offline (protect cpu0 unconditionally)
-	for _, wantOnline := range []bool{true, false} {
-		for _, item := range rawCores {
-			cm, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			cid := jsonInt(cm["id"], -1)
-			on, _ := cm["online"].(bool)
-			if cid <= 0 || on != wantOnline {
-				continue
-			}
-			val := "0\n"
-			if on {
-				val = "1\n"
-			}
-			_ = os.WriteFile(filepath.Join(cpuSysDir, fmt.Sprintf("cpu%d", cid), "online"), []byte(val), 0o644)
-		}
+	if err := applyCpuCoreList(rawCores); err != nil {
+		return map[string]any{"ok": 0, "error": err.Error()}
 	}
-	if persist, _ := m["persistent"].(bool); persist {
-		_ = writeJSONAtomic(filepath.Join(b.stateDir(), "cpu-cores.json"), map[string]any{"cores": rawCores})
-	} else {
+	persist, hasPersist := parseBoolArg(m["persistent"])
+	if !hasPersist {
+		persist, _ = parseBoolArg(m["persist"])
+	}
+	if resetReq || !persist {
 		_ = os.Remove(filepath.Join(b.stateDir(), "cpu-cores.json"))
+	} else {
+		_ = writeJSONAtomic(filepath.Join(b.stateDir(), "cpu-cores.json"), map[string]any{"cores": rawCores})
 	}
 	return b.handleCpuCoresGet()
 }
@@ -1364,7 +2191,8 @@ func (b *BridgeServer) handleNfcGet() map[string]any {
 	if m == nil {
 		return map[string]any{"ok": true, "supported": 0}
 	}
-	en := strings.EqualFold(m[1], "on")
+	st := strings.ToLower(m[1])
+	en := st == "on" || st == "turning_on" || st == "state_on" || st == "state_turning_on"
 	return map[string]any{"ok": true, "supported": 1, "device": "android-nfc", "enabled": en}
 }
 
@@ -1380,22 +2208,36 @@ func (b *BridgeServer) handleNfcSet(on bool) map[string]any {
 	return map[string]any{"ok": true, "supported": 1, "enabled": on}
 }
 
+func findUsbRolePath() string {
+	for _, p := range []string{usbRolePath, usbRoleAlt} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	if matches, err := filepath.Glob("/sys/class/usb_role/*/role"); err == nil && len(matches) > 0 {
+		sort.Strings(matches)
+		return matches[0]
+	}
+	return usbRolePath
+}
+
 func (b *BridgeServer) handleUsbRoleSet(raw any) map[string]any {
 	role := strings.ToLower(strings.TrimSpace(jsonStr(raw)))
 	if role != "host" && role != "device" {
 		return map[string]any{"ok": false, "error": "USB 角色须为 host 或 device"}
 	}
-	target := usbRolePath
-	if _, err := os.Stat(target); err != nil {
-		target = usbRoleAlt
-	}
+	target := findUsbRolePath()
 	if err := os.WriteFile(target, []byte(role+"\n"), 0o644); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
-	return map[string]any{"ok": true, "role": role}
+	return map[string]any{"ok": true, "role": role, "path": target}
 }
 
 func (b *BridgeServer) replayPersistedHostState() {
+	// Capture clean boot baselines before applying persisted overrides
+	b.captureCpuBaseline()
+	_, _ = b.ensureNetperfBaseline()
+
 	// Replay TTL
 	if saved := readJSONMap(b.ttlStatePath()); saved != nil && saved["enabled"] == true {
 		if v := jsonInt(saved["value"], 0); v >= 1 && v <= 255 {
@@ -1404,25 +2246,23 @@ func (b *BridgeServer) replayPersistedHostState() {
 	}
 	// Replay TCP congestion control
 	if saved := readJSONMap(filepath.Join(b.stateDir(), "netperf.json")); saved != nil {
-		if alg := jsonStr(saved["algorithm"]); alg != "" {
-			_ = b.handleNetperfSet(alg)
+		if sel := nonEmpty(jsonStr(saved["selection"]), jsonStr(saved["algorithm"])); sel != "" {
+			_ = b.handleNetperfSet(sel)
 		}
 	}
-	// Replay CPU freq policy
+	// Replay CPU core hotplug first, then CPU freq policy
+	if saved := readJSONMap(filepath.Join(b.stateDir(), "cpu-cores.json")); saved != nil {
+		if rawCores, ok := saved["cores"].([]any); ok && len(rawCores) > 0 {
+			_ = applyCpuCoreList(rawCores)
+		}
+	}
 	if saved := readJSONMap(filepath.Join(b.stateDir(), "cpu.json")); saved != nil {
 		if changes, ok := saved["changes"].([]any); ok && len(changes) > 0 {
 			_ = applyCpuChanges(changes)
 		}
 	}
-	// Replay RPS/XPS & mihomo big-core affinity
-	if saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json")); saved != nil {
-		if v, ok := saved["irq_rps"].(bool); ok && v {
-			applyHostRpsXps(true)
-		}
-		if v, ok := saved["mihomo_bigcore"].(bool); ok && v {
-			applyMihomoBigCore(true)
-		}
-	}
-	// Replay saved band locks when auto_apply is enabled
+	// Replay RPS/XPS, mihomo big-core affinity & nft flowtable
+	b.syncAccelRuntime()
+	// Replay saved band/mode/EN-DC locks when auto_apply is enabled
 	go b.replayBandLocks()
 }

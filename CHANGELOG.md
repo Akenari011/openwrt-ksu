@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.0.0-r7
+- **全量真实现高通 QMI 扩展协议栈（WMS / UIM / DMS / NAS）**：
+  - **短信真收发与真删**：新增原生 `AF_QIPCRTR` QMI WMS (`0x05`) 3GPP SMS-SUBMIT PDU 编码器（支持 GSM-7、UCS-2 中文与 8-bit UDH 多段长短信分片），实现双卡独立真发短信并同步写入系统发件箱；修复 Android 14–17 `/data/user_de/0/.../mmssms.db` 路径探测，接入 `content delete` 真删宿主机短信；修复短信转发代理 Fake-IP (`198.18.0.0/15`) 拦截误杀。
+  - **SIM 卡管理真实现**：接入 QMI UIM (`0x0B`) 实时读取双卡插卡/电源/PIN/PUK 剩余次数，完整支持 PIN 启停/验证/修改、PUK 解锁、按槽独立单卡断电/上电，以及通过 `cmd phone set-default-data-sub-id` 真切换默认上网卡。
+  - **基带软复位与漫游/APN 真实现**：快捷控制「重启调制解调器」改为 QMI DMS (`0x002E`) `LOW_POWER -> ONLINE` 软复位（不断热点、约 10–30 秒重连）；数据漫游开关直连 `Settings.Global.data_roaming`；APN 管理接通 `content` 增删改切并按当前 SIM PLMN 过滤。
+  - **QMI NAS 5G-A / 锁频锁小区深度加固**：修复双卡 IMEI/SIM 绑定防串槽、补全 `NRMode=3 (Disabled)` 与 3 位 MNC (`TLV 0x22`)、隔离 5G SA 下 `0x00AC` 旧缓存防误判 NSA、NSA 双 RAT 独立补齐 PCI/带宽、新增 FDD=15kHz / TDD=30kHz / mmWave=120kHz 自动 SCS 推断与手动 SCS 选择下拉、支持 `EARFCN=0` 与全量 NR/LTE 频段表。
+- **宿主机热点、网络加速、TTL 与 CPU 全面做真**：
+  - **Android 真热点管理**：解析 `/data/misc/apexdata/com.android.wifi/WifiConfigStoreSoftAp.xml` 读取真实 SSID/密码/WPA2-WPA3/频段/隐藏状态；应用配置同步下发 `cmd wifi start-softap`；踢人真调 `iw dev <ap> station del <mac>`；二维码弹窗兼容 `payload`/`qr_text` 并支持一键复制。
+  - **流量、仪表盘与网速全修**：路由解析隔离 `LocalLogs:` 历史段与 IMS 专网并输出 `default_interface`，实时网速自动跟随 Wi-Fi / 蜂窝默认出口（且单次抖动不清空曲线）；流量账本动态追踪活跃 `rmnet_dataN` 并在切卡时先建基线防暴增；聚合读取 Android `/sys/class/power_supply/battery` 防双电芯功率翻倍/反转；容器 `system.info` 补全 `root`/`tmp` 空间并新增只读 `network.interface.dump`、`log.read` 与安全 `/sbin/logread`（零碰宿主机 `/dev/log` 与 `/proc/kmsg`）。
+  - **TTL 与加速安全加固**：IPv6 TTL 规则自动豁免 ICMPv6 133–136 (NDP/RA/RS) 并实测内核链存活状态；动态探测 `nft flowtable`（不支持时诚实提示由高通 IPA/eBPF 硬件通道加速，绝不误报避让暂停）；后台 8 秒巡检自动热刷 DNS 并补绑重启后的 `mihomo` 至超大核；TCP 关闭自定义后恢复宿主机原始 `default_qdisc`。
+  - **CPU 真基线、温区与核心持久化**：启动抓取真实频率基线供「恢复启动基线」精确还原；读取 `/sys/class/thermal` 真实传感器并默认展开；支持核心开关持久化与开机自动回放；在高通设备上自动隐藏无效的展锐调压卡片。
+- **容器与工程架构彻底重构**：
+  - 优先采用容器私有 `pivot_root` 净化 `/proc/mounts`（平滑回退 `chroot`），内置 `ip-full` 与 `conntrack`，容器内拉起轻量 `crond`（保留 `/etc/crontabs`）使 LuCI「计划任务」真实可用；裁剪高危 `flash`/`attendedsysupgrade` 及无效宿主机服务菜单；修正 `esim` 菜单排序防抢占「网络锁定」默认页。
+  - `daemon.lock` (`flock`) + PID 归属校验 + 指数退避 + 日志 2MB 轮转；`customize.sh` 支持 `--offline` 快速离线升级与防 `ETXTBSY`；`uninstall.sh` 彻底清理宿主机 `BIXI_OWRT_TTL` 链与 `nft bixi_accel` 表；模块 WebUI 增加编辑端口保护、`bootstrapping` 状态续接与局域网空密码安全提醒。
+  - 彻底清除 `build_module.sh` 中全部脆弱的 Python 字符串替换逻辑，所有改动均作为一等源码正式落盘在 `overlay/bixi-overlay/`，新增全量 `sh`/`json`/`js` 静态检查并扩充 Go 回归单测。
+
 ## v1.0.0-r6
 - **修复已锁定小区「解锁 NR / 解锁 LTE」按钮不可点击**：移除误加的 `.locked` 样式类（该类在 `common.js` 中包含 `pointer-events:none` 导致点击穿透失效），改用高对比可点击按钮并采用 `closest()` 事件委托，下发后实时生效。
 - **加固 QMI 频段全掩码回读与双 TLV 同步**：回读时同时核对 `ExtLTE (0x23)`、`LTE64 (0x15)`、`NR_SA (0x2C)`、`NR_NSA (0x2D)` 与 `NR_Combined (0x28)`（并精确处理 `LTE64` 不含 `>64` 频段的边界），写入 `<=64` LTE 频段时同步更新 `0x24` 与 `0x15`；在 `qmi-probe` 新增 `ssp_tlvs` 原始 TLV 诊断摘要。

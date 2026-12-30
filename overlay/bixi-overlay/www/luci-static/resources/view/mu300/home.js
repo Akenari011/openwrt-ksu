@@ -161,8 +161,12 @@ return view.extend({
 		if (a) {
 			chips.push('<span class="mud-tag">IRQ/RPS: ' + M.esc(a.irq_rps ? '开' : '关') + '</span>');
 			chips.push('<span class="mud-tag">mihomo大核: ' + M.esc(a.mihomo_bigcore ? '开' : '关') + '</span>');
-			var offloadTxt = a.flow_paused_for_mihomo ? '避让暂停' : (a.flow_active ? '运行中' : (a.flow_offload ? '已开' : '关'));
-			chips.push('<span class="mud-tag">卸载: ' + M.esc(offloadTxt) + '</span>');
+			if (a.flow_offload_supported === false) {
+				chips.push('<span class="mud-tag">转发: 硬件IPA</span>');
+			} else {
+				var offloadTxt = a.flow_paused_for_mihomo ? '避让暂停' : (a.flow_active ? '运行中' : (a.flow_offload ? '已开' : '关'));
+				chips.push('<span class="mud-tag">卸载: ' + M.esc(offloadTxt) + '</span>');
+			}
 		}
 		var devUrl = typeof L !== 'undefined' && typeof L.url === 'function' ? L.url('admin', 'modem', 'device') : '#';
 		chips.push('<a class="mud-tag" href="' + M.esc(devUrl) + '" style="text-decoration:none">配置 →</a>');
@@ -171,29 +175,33 @@ return view.extend({
 	},
 
 	updateRates: function(sample) {
-		var delta = R.rateDelta(this.lastNet, sample);
-		if (!delta) {
-			this.dlHist = []; this.ulHist = [];
-			M.v('spark-dl').innerHTML = ''; M.v('spark-ul').innerHTML = '';
-		}
-		this.lastNet = sample && sample.available ? sample : null;
-		if (!this.lastNet) {
+		if (!sample || !sample.available) {
+			this.lastNet = null;
 			M.set('dl', '--'); M.set('ul', '--');
-			M.set('rx', '--'); M.set('tx', '--');
 			return;
 		}
-		M.set('rx', M.fmtBytes(sample.rx)); M.set('tx', M.fmtBytes(sample.tx));
-		if (!delta) {
-			M.set('dl', '--'); M.set('ul', '--');
+		var devChanged = this.lastRateDev && sample.device && sample.device !== this.lastRateDev;
+		if (devChanged) {
 			this.dlHist = []; this.ulHist = [];
-		} else {
+			this.lastNet = null;
+			M.v('spark-dl').innerHTML = ''; M.v('spark-ul').innerHTML = '';
+		}
+		if (sample.device) this.lastRateDev = sample.device;
+		var delta = R.rateDelta(this.lastNet, sample);
+		this.lastNet = sample;
+		M.set('rx', M.fmtBytes(sample.rx)); M.set('tx', M.fmtBytes(sample.tx));
+		if (delta) {
 			M.set('dl', M.fmtRate(delta.dl)); M.set('ul', M.fmtRate(delta.ul));
 			this.dlHist.push(delta.dl); this.ulHist.push(delta.ul);
 			if (this.dlHist.length > RATE_WIN) { this.dlHist.shift(); this.ulHist.shift(); }
+		} else if (!this.dlHist.length) {
+			M.set('dl', '--'); M.set('ul', '--');
 		}
-		var peak = Math.max(1, Math.max.apply(null, this.dlHist.concat(this.ulHist)));
-		M.spark(M.v('spark-dl'), this.dlHist, 0, peak, RATE_WIN);
-		M.spark(M.v('spark-ul'), this.ulHist, 0, peak, RATE_WIN);
+		if (this.dlHist.length) {
+			var peak = Math.max(1, Math.max.apply(null, this.dlHist.concat(this.ulHist)));
+			M.spark(M.v('spark-dl'), this.dlHist, 0, peak, RATE_WIN);
+			M.spark(M.v('spark-ul'), this.ulHist, 0, peak, RATE_WIN);
+		}
 	},
 
 	html: function() {
@@ -438,7 +446,7 @@ return view.extend({
 				{ danger: !!on }, 'wifi', on ? 'off' : 'on');
 		};
 		q('btn-modem').onclick = function() {
-			return confirmAction(this, '重启调制解调器', '蜂窝连接会中断 1-2 分钟。',
+			return confirmAction(this, '重启调制解调器', '通过 QMI DMS 软复位基带，Wi-Fi 热点不受影响，蜂窝短暂重连（约 10–30 秒）。',
 				{ danger: true }, 'modem-reset', null);
 		};
 		Boot.bind(self, root, act, function() { return !self._disposed && root.isConnected; });
@@ -453,7 +461,7 @@ return view.extend({
 			var btn = ev.target;
 			if (!btn.getAttribute || !btn.getAttribute('data-lock')) return;
 			var key = btn.getAttribute('data-lock');
-			M.confirmBox('锁定小区 ' + key.replace(':', ' ') + '?', '协议栈会重启（SFUN），蜂窝断开约半分钟。', { danger: true })
+			M.confirmBox('锁定小区 ' + key.replace(':', ' ') + '?', '将通过 QMI NAS 锁定该小区，蜂窝可能短暂重选。', { danger: false })
 				.then(function(go) {
 				if (!go || self._disposed || self._locking) return;
 				self._locking = true;
@@ -525,7 +533,7 @@ return view.extend({
 		}
 		/* 快档覆盖：sig（服务小区/注册）盖在慢档缓存 c 的对应字段上 */
 		this._slowCell = M.mergeCell(this._slowCell, st.cell);
-		var pending = !st.cell || !!st.cell.partial || !!st.refreshing;
+		var pending = !st.cell || !st.cell.ts || !!st.cell.partial;
 		var progress = M.v('slow-progress');
 		if (progress) {
 			progress.classList.toggle('is-loading', pending && !(st.cell && st.cell.error));
@@ -581,13 +589,15 @@ return view.extend({
 		var rat = absent ? '未插卡' : '--';
 		var nr5g = (!absent && c && !c.error && c.nr5g && typeof c.nr5g === 'object') ? c.nr5g : {};
 		var is5ga = false;
+		var hasNr = false;
+		var hasLte = false;
 		if (!absent && c && !c.error) {
-			var nr = c.nr && c.nr.band ? true : false;
-			var lte = c.lte && c.lte.band ? true : false;
-			is5ga = !!(nr && (nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
-			if (nr && lte) rat = is5ga ? '5G-A NSA' : '5G NSA';
-			else if (nr) rat = is5ga ? '5G-A SA' : '5G SA';
-			else if (lte) {
+			hasNr = !!(c.nr && (c.nr.band || c.nr.arfcn != null || c.nr.rsrp != null));
+			hasLte = !!(c.lte && (c.lte.band || c.lte.earfcn != null));
+			is5ga = !!(hasNr && (nr5g.is_5ga === true || nr5g.nr_ca === true || Number(nr5g.ca_count) >= 2));
+			if (hasNr && hasLte) rat = is5ga ? '5G-A NSA' : '5G NSA';
+			else if (hasNr) rat = is5ga ? '5G-A SA' : '5G SA';
+			else if (hasLte) {
 				var act = (c.operator && c.operator.act) || (c.reg && c.reg.act);
 				rat = (act == 13) ? '5G NSA' : (act == 11 || act == 18 || act == 19) ? '5G' : (act == 7 || act == 10) ? '4G' : (act >= 2 && act <= 6) ? '3G' : '4G';
 			} else if (c.cfun === 0) rat = '无线电已关';
@@ -625,11 +635,11 @@ return view.extend({
 		M.set('op', oper + (score != null ? ' · 信号 ' + label + ' ' + score.toFixed(1) + ' 分' : ' · 信号 ' + label));
 
 		var cl = [];
-		var nrCarriers = (!absent && c && !c.error && Array.isArray(nr5g.carriers)) ? nr5g.carriers.filter(function(item) { return item && item.band; }) : [];
+		var nrCarriers = (!absent && c && !c.error && Array.isArray(nr5g.carriers)) ? nr5g.carriers.filter(function(item) { return item && (item.band || item.arfcn != null); }) : [];
 		if (nrCarriers.length > 0) {
 			nrCarriers.forEach(function(item) {
 				var prefix = item.role ? (item.role + ' ') : '';
-				var bandTxt = item.band_name ? String(item.band_name) : ('n' + item.band);
+				var bandTxt = item.band_name ? String(item.band_name) : (item.band ? ('n' + item.band) : 'NR');
 				var segs = [prefix + bandTxt];
 				if (item.bw_mhz != null) segs.push(item.bw_mhz + ' MHz');
 				else if (item.bandwidth) segs.push(String(item.bandwidth));
@@ -638,11 +648,29 @@ return view.extend({
 				if (item.arfcn != null) segs.push('ARFCN ' + item.arfcn);
 				cl.push(segs.join(' · '));
 			});
-		} else if (c && c.nr && c.nr.band) {
-			cl.push('n' + c.nr.band + (c.nr.bw_mhz ? ' · ' + c.nr.bw_mhz + ' MHz' : '') + ' · PCI ' + c.nr.pci + ' · ARFCN ' + c.nr.arfcn);
+		} else if (hasNr) {
+			cl.push((c.nr.band ? ('n' + c.nr.band) : 'NR') +
+				(c.nr.bw_mhz ? ' · ' + c.nr.bw_mhz + ' MHz' : '') +
+				(c.nr.pci != null ? ' · PCI ' + c.nr.pci : '') +
+				(c.nr.arfcn != null ? ' · ARFCN ' + c.nr.arfcn : ''));
 		}
-		if (c && c.lte && c.lte.band) cl.push('锚点 B' + c.lte.band + ' · PCI ' + c.lte.pci + ' · EARFCN ' + c.lte.earfcn +
-			(c.lte.sinr != null ? ' · SINR ' + c.lte.sinr.toFixed(1) + ' dB' : ''));
+		var lteCarriers = (!absent && c && !c.error && c.lte && Array.isArray(c.lte.carriers)) ? c.lte.carriers.filter(function(item) { return item && (item.band || item.earfcn != null); }) : [];
+		if (lteCarriers.length > 1) {
+			lteCarriers.forEach(function(item) {
+				var role = item.role || 'LTE';
+				var segs = [(hasNr && role === 'PCC' ? '锚点 ' : (role + ' ')) + (item.band ? ('B' + item.band) : 'LTE')];
+				if (item.bw_mhz != null) segs.push(item.bw_mhz + ' MHz');
+				if (item.pci != null) segs.push('PCI ' + item.pci);
+				if (item.earfcn != null) segs.push('EARFCN ' + item.earfcn);
+				cl.push(segs.join(' · '));
+			});
+		} else if (hasLte) {
+			cl.push((hasNr ? '锚点 ' : '') + (c.lte.band ? ('B' + c.lte.band) : 'LTE') +
+				(c.lte.bw ? ' · ' + c.lte.bw : '') +
+				(c.lte.pci != null ? ' · PCI ' + c.lte.pci : '') +
+				(c.lte.earfcn != null ? ' · EARFCN ' + c.lte.earfcn : '') +
+				(c.lte.sinr != null ? ' · SINR ' + c.lte.sinr.toFixed(1) + ' dB' : ''));
+		}
 		M.v('cellline').innerHTML = cl.map(M.esc).join('<br>') || '<span style="color:var(--text-muted,var(--text-light,#777))">未驻留小区</span>';
 		this.paintAccelStrip();
 
@@ -654,15 +682,19 @@ return view.extend({
 			'<span class="mud-q" style="background:color-mix(in oklab,' + col + ' 16%,transparent);color:' + col + '">' + label + '</span>' +
 			(rsrq != null ? '<span class="mud-tag">RSRQ ' + rsrq.toFixed(1) + '</span>' : '') +
 			(sinr != null ? '<span class="mud-tag">SINR ' + sinr.toFixed(1) + '</span>' : '') +
+			(nr5g.ca_summary ? '<span class="mud-tag">' + M.esc(nr5g.ca_summary) + '</span>' : '') +
 			(isFinite(airMax) && airMax > 0 ? '<span class="mud-tag">峰值 ' + M.esc(airMax.toFixed(0)) + ' Mbps</span>' : '');
 
 		/* -- 链路与流量 */
 		var nrk = (c && c.nr) || null;
 		var radioMetrics = '';
-		if (c && c.nr && c.nr.band) radioMetrics += radioMetricRows('5G', 'nr', c.nr);
-		if (c && c.lte && c.lte.band) radioMetrics += radioMetricRows('4G', 'lte', c.lte);
+		if (hasNr) radioMetrics += radioMetricRows('5G', 'nr', c.nr);
+		if (hasLte) radioMetrics += radioMetricRows('4G', 'lte', c.lte);
 		M.v('radio-metrics').innerHTML = radioMetrics || radioMetricRows('', 'nr', null);
-		M.set('bw', nrk && nrk.bw_mhz ? nrk.bw_mhz + ' MHz' : (c && c.lte && c.lte.bw) || '--');
+		var totalBw = nr5g.total_bw_mhz != null && Number(nr5g.total_bw_mhz) > 0
+			? Number(nr5g.total_bw_mhz) + ' MHz' + (nr5g.ca_count >= 2 ? (' (' + nr5g.ca_count + 'CC)') : '')
+			: (nrk && nrk.bw_mhz ? nrk.bw_mhz + ' MHz' : (c && c.lte && c.lte.bw) || '--');
+		M.set('bw', totalBw);
 		var qos = c && c.qos;
 		M.set('qci', qos && qos.qci != null ? qos.qci : '--');
 		M.set('ambr', qos && qos.dl != null ? qos.dl + ' / ' + qos.ul + ' Mbps' : '--');
@@ -683,13 +715,13 @@ return view.extend({
 		if (c && c.reg) {
 			reg = regmap[c.reg.stat] || ('状态 ' + c.reg.stat);
 			if (c.reg.tac) reg += ' · TAC ' + c.reg.tac;
-			if (c.reg5g && c.reg5g.stat == 1) reg += ' · 5G ' + regmap[c.reg5g.stat];
+			if (c.reg5g && (c.reg5g.stat == 1 || c.reg5g.stat == 5)) reg += ' · 5G ' + regmap[c.reg5g.stat];
 		} else if (c && c.error) reg = c.error;
 		M.set('reg', reg);
 
-		var anchor = (c && c.lte && c.lte.band) ? c.lte : null;
+		var anchor = hasLte ? c.lte : null;
 		M.v('lteanchor').innerHTML = anchor ?
-			'<div class="mud-r"><span class="mud-k">' + (c.nr && c.nr.band ? 'LTE 锚点' : 'LTE 链路') + '</span><span class="mud-v">B' + M.esc(anchor.band) +
+			'<div class="mud-r"><span class="mud-k">' + (hasNr ? 'LTE 锚点' : 'LTE 链路') + '</span><span class="mud-v">' + (anchor.band ? ('B' + M.esc(anchor.band)) : 'LTE') +
 			' · RSRP ' + (anchor.rsrp != null ? anchor.rsrp.toFixed(1) : '--') +
 			(anchor.sinr != null ? ' · SINR ' + anchor.sinr.toFixed(1) : '') +
 			(anchor.ca ? ' · ' + M.esc(anchor.ca) : '') + '</span></div>' : '';

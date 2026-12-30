@@ -24,6 +24,7 @@ const (
 	defaultBaseDir   = "/data/adb/bixi_openwrt"
 	defaultModuleDir = "/data/adb/modules/bixi_openwrt"
 	defaultPort      = 8080
+	maxDaemonLogSize = 2 * 1024 * 1024
 )
 
 type RuntimeConfig struct {
@@ -61,10 +62,67 @@ func saveRuntimeConfig(baseDir string, cfg RuntimeConfig) error {
 	return writeJSONAtomic(filepath.Join(baseDir, "state", "config.json"), cfg)
 }
 
+func acquireFileLock(lockPath string, nonBlocking bool) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o750); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o640)
+	if err != nil {
+		return nil, err
+	}
+	how := syscall.LOCK_EX
+	if nonBlocking {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func isLockHeld(lockPath string) bool {
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0o640)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return true
+	}
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false
+}
+
+func isRootPasswordEmpty(rootfs string) bool {
+	raw, err := os.ReadFile(filepath.Join(rootfs, "etc", "shadow"))
+	if err != nil {
+		return true
+	}
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(ln, "root:") {
+			parts := strings.Split(ln, ":")
+			if len(parts) < 2 {
+				return true
+			}
+			hash := strings.TrimSpace(parts[1])
+			return hash == "" || hash == "!" || hash == "*" || hash == "x"
+		}
+	}
+	return true
+}
+
+func rotateLogIfLarge(path string, maxBytes int64) {
+	fi, err := os.Stat(path)
+	if err != nil || fi.Size() < maxBytes {
+		return
+	}
+	_ = os.Rename(path, path+".1")
+}
+
 // initAndroidNet fixes CGO_ENABLED=0 DNS resolution (Android lacks /etc/resolv.conf)
 // and TLS root CA loading (Android 14/15/16 APEX Conscrypt cacerts).
 func initAndroidNet() {
-	// 1. Custom DNS resolver using Android net.dns1/2 with public DNS fallback
 	net.DefaultResolver = &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -86,7 +144,6 @@ func initAndroidNet() {
 		},
 	}
 
-	// 2. Load Android APEX Conscrypt + system CA certificates if present
 	caDirs := []string{
 		"/apex/com.android.conscrypt/cacerts",
 		"/system/etc/security/cacerts",
@@ -127,7 +184,7 @@ func updateModulePropDesc(status string) {
 	if err != nil {
 		return
 	}
-	baseDesc := "Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + bixi 5G-A dashboard (zero-leak chroot, preserves hardware GREEN/Locked)."
+	baseDesc := "OpenWrt-KSU (OpenWrt 25.12.7 + Aurora 1.4.0 + Qualcomm 5G-A dashboard, zero-leak container, preserves hardware GREEN/Locked)."
 	newLine := fmt.Sprintf("description=%s [%s]", baseDesc, status)
 	lines := strings.Split(string(raw), "\n")
 	replaced := false
@@ -166,20 +223,15 @@ func detachPidFromAppCgroup(pid int) {
 		return
 	}
 	pidStr := strconv.Itoa(pid) + "\n"
-	// Order matters: root cgroup v2 first; if kernel forbids direct root write, fall back to
-	// system/uid_0 cgroup v2; also migrate legacy cgroup v1 freezer/cpuctl/cpuset hierarchies.
-	v2Moved := false
 	for _, p := range []string{
 		"/sys/fs/cgroup/cgroup.procs",
 		"/sys/fs/cgroup/system/cgroup.procs",
 		"/sys/fs/cgroup/uid_0/cgroup.procs",
 	} {
 		if err := os.WriteFile(p, []byte(pidStr), 0o644); err == nil {
-			v2Moved = true
 			break
 		}
 	}
-	_ = v2Moved
 	for _, p := range []string{
 		"/dev/freezer/cgroup.procs",
 		"/dev/cpuctl/cgroup.procs",
@@ -190,7 +242,6 @@ func detachPidFromAppCgroup(pid int) {
 	} {
 		_ = os.WriteFile(p, []byte(pidStr), 0o644)
 	}
-	// Protect background OpenWrt supervisor from Android LMKD kills.
 	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("-500\n"), 0o644)
 }
 
@@ -201,14 +252,39 @@ func (d *daemonSupervisor) run() int {
 	_ = os.MkdirAll(runDir, 0o750)
 	daemonPidPath := filepath.Join(runDir, "daemon.pid")
 	containerPidPath := filepath.Join(runDir, "container.pid")
+	daemonLockPath := filepath.Join(runDir, "daemon.lock")
 
-	// Stop stale daemon if any
+	// Gracefully stop any stale daemon and wait until it actually exits before binding the socket
 	if old := readPidFile(daemonPidPath); old > 1 && old != os.Getpid() && pidAlive(old) {
 		_ = syscall.Kill(old, syscall.SIGTERM)
-		time.Sleep(500 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) && pidAlive(old) {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if pidAlive(old) {
+			_ = syscall.Kill(old, syscall.SIGKILL)
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
-	_ = os.WriteFile(daemonPidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
-	defer os.Remove(daemonPidPath)
+
+	lockFile, err := acquireFileLock(daemonLockPath, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bixi-owrtd: failed to lock daemon.lock: %v\n", err)
+		return 1
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		lockFile.Close()
+	}()
+
+	myPid := os.Getpid()
+	_ = os.WriteFile(daemonPidPath, []byte(strconv.Itoa(myPid)+"\n"), 0o644)
+	cleanupPid := func() {
+		if readPidFile(daemonPidPath) == myPid {
+			_ = os.Remove(daemonPidPath)
+		}
+	}
+	defer cleanupPid()
 
 	d.bridge = NewBridgeServer(d.baseDir)
 	if err := d.bridge.Start(); err != nil {
@@ -241,22 +317,31 @@ func (d *daemonSupervisor) run() int {
 			_ = os.Remove(containerPidPath)
 			updateModulePropDesc("Stopped")
 			d.bridge.Close()
-			_ = os.Remove(daemonPidPath)
+			cleanupPid()
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			lockFile.Close()
 			os.Exit(0)
 		}
 	}()
 
-	// Background hotspot/LAN watcher & idle shutdown timer
+	rootfs := filepath.Join(d.baseDir, "rootfs")
+
+	// Background hotspot/LAN watcher, DNS hot-refresh, accel auto-rebind & idle shutdown timer
 	go func() {
 		ticker := time.NewTicker(8 * time.Second)
 		defer ticker.Stop()
 		for range ticker.C {
 			d.mu.Lock()
-			if d.stopping {
-				d.mu.Unlock()
+			stopping := d.stopping
+			d.mu.Unlock()
+			if stopping {
 				return
 			}
-			d.mu.Unlock()
+			if !isRootfsInstalled(rootfs) {
+				continue
+			}
+			syncResolvConf(rootfs)
+			d.bridge.syncAccelRuntime()
 			rt := d.bridge.syncHotspotFiles()
 			d.bridge.tickHotspotIdle()
 			cfg := loadRuntimeConfig(d.baseDir)
@@ -276,7 +361,7 @@ func (d *daemonSupervisor) run() int {
 		}
 	}()
 
-	rootfs := filepath.Join(d.baseDir, "rootfs")
+	backoff := 2 * time.Second
 	for {
 		d.mu.Lock()
 		if d.stopping {
@@ -289,7 +374,7 @@ func (d *daemonSupervisor) run() int {
 			updateModulePropDesc("Not Initialized — tap Open to bootstrap")
 			select {
 			case <-d.reloadCh:
-			case <-time.After(5 * time.Second):
+			case <-time.After(15 * time.Second):
 			}
 			continue
 		}
@@ -306,9 +391,11 @@ func (d *daemonSupervisor) run() int {
 			"BIXI_OWRT_LAN_IP=" + lanIP,
 		}
 		logPath := filepath.Join(runDir, "container.log")
+		rotateLogIfLarge(logPath, maxDaemonLogSize)
 		logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 
-		cmd := startContainerCmd(d.baseDir, extraEnv, []string{"/usr/libexec/bixi-container-init"})
+		startedAt := time.Now()
+		cmd := startContainerCmd(d.baseDir, extraEnv, []string{"/usr/libexec/bixi-container-init"}, true)
 		if logFile != nil {
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
@@ -319,7 +406,10 @@ func (d *daemonSupervisor) run() int {
 			}
 			fmt.Fprintf(os.Stderr, "bixi-owrtd: container start failed: %v\n", err)
 			updateModulePropDesc("Error starting container")
-			time.Sleep(3 * time.Second)
+			time.Sleep(backoff)
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
 			continue
 		}
 
@@ -343,7 +433,6 @@ func (d *daemonSupervisor) run() int {
 
 		select {
 		case <-doneCh:
-			// Container exited unexpectedly; wait briefly before restart
 			if logFile != nil {
 				logFile.Close()
 			}
@@ -355,9 +444,15 @@ func (d *daemonSupervisor) run() int {
 			if stopping {
 				return 0
 			}
-			time.Sleep(2 * time.Second)
+			if time.Since(startedAt) >= 30*time.Second {
+				backoff = 2 * time.Second
+			}
+			time.Sleep(backoff)
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
 		case <-d.reloadCh:
-			// Graceful restart to pick up new LAN IP / port / rootfs
+			backoff = 2 * time.Second
 			killProcessGroup(cmd.Process.Pid, 4*time.Second)
 			<-doneCh
 			if logFile != nil {
@@ -388,11 +483,14 @@ func onOff(b bool) string {
 func buildStatusObj(baseDir string) map[string]any {
 	cfg := loadRuntimeConfig(baseDir)
 	runDir := filepath.Join(baseDir, "run")
+	rootfs := filepath.Join(baseDir, "rootfs")
 	dpid := readPidFile(filepath.Join(runDir, "daemon.pid"))
 	cpid := readPidFile(filepath.Join(runDir, "container.pid"))
 	dAlive := pidAlive(dpid)
 	cAlive := pidAlive(cpid)
-	installed := isRootfsInstalled(filepath.Join(baseDir, "rootfs"))
+	installed := isRootfsInstalled(rootfs)
+	bootstrapping := isLockHeld(filepath.Join(runDir, "bootstrap.lock"))
+	pwdEmpty := installed && isRootPasswordEmpty(rootfs)
 	sockReady := false
 	if st, err := os.Stat(filepath.Join(runDir, "bridge.sock")); err == nil && (st.Mode()&os.ModeSocket != 0) {
 		sockReady = true
@@ -403,22 +501,24 @@ func buildStatusObj(baseDir string) map[string]any {
 		lanURL = fmt.Sprintf("http://%s:%d", rt.IP, cfg.Port)
 	}
 	return map[string]any{
-		"ok":                true,
-		"installed":         installed,
-		"daemon_running":    dAlive,
-		"daemon_pid":        dpid,
-		"container_running": cAlive,
-		"container_pid":     cpid,
-		"bridge_ready":      sockReady,
-		"port":              cfg.Port,
-		"listen_lan":        cfg.ListenLAN,
-		"auto_start":        cfg.AutoStart,
-		"local_url":         fmt.Sprintf("http://127.0.0.1:%d", cfg.Port),
-		"lan_url":           lanURL,
-		"hotspot_active":    rt.Active,
-		"hotspot_iface":     rt.Iface,
-		"hotspot_ip":        rt.IP,
-		"owrt_version":      owrtVersion,
+		"ok":                  true,
+		"installed":           installed,
+		"bootstrapping":       bootstrapping,
+		"root_password_empty": pwdEmpty,
+		"daemon_running":      dAlive,
+		"daemon_pid":          dpid,
+		"container_running":   cAlive,
+		"container_pid":       cpid,
+		"bridge_ready":        sockReady,
+		"port":                cfg.Port,
+		"listen_lan":          cfg.ListenLAN,
+		"auto_start":          cfg.AutoStart,
+		"local_url":           fmt.Sprintf("http://127.0.0.1:%d", cfg.Port),
+		"lan_url":             lanURL,
+		"hotspot_active":      rt.Active,
+		"hotspot_iface":       rt.Iface,
+		"hotspot_ip":          rt.IP,
+		"owrt_version":        owrtVersion,
 	}
 }
 
@@ -430,12 +530,13 @@ func stopDaemon(baseDir string) {
 	}
 	if dpid := readPidFile(filepath.Join(runDir, "daemon.pid")); dpid > 1 && pidAlive(dpid) {
 		_ = syscall.Kill(dpid, syscall.SIGTERM)
-		deadline := time.Now().Add(4 * time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) && pidAlive(dpid) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		if pidAlive(dpid) {
 			_ = syscall.Kill(dpid, syscall.SIGKILL)
+			time.Sleep(100 * time.Millisecond)
 		}
 		_ = os.Remove(filepath.Join(runDir, "daemon.pid"))
 	}
@@ -454,7 +555,9 @@ func startDaemonBg(baseDir string) error {
 	if err != nil {
 		self = filepath.Join(baseDir, "bin", "bixi-owrtd")
 	}
-	logFile, err := os.OpenFile(filepath.Join(runDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logPath := filepath.Join(runDir, "daemon.log")
+	rotateLogIfLarge(logPath, maxDaemonLogSize)
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return err
 	}
@@ -558,24 +661,32 @@ func main() {
 		st1 := b.handleQmiStatus(1)
 		summarizeLive := func(st map[string]any) map[string]any {
 			return map[string]any{
-				"serving":     st["serving"],
-				"signal":      st["signal"],
-				"carriers":    st["carriers"],
-				"nr_ca_count": st["nr_ca_count"],
-				"ca_summary":  st["ca_summary"],
-				"is_5ga":      st["is_5ga"],
-				"nr_rrc":      st["nr_rrc"],
-				"lte_rrc":     st["lte_rrc"],
-				"phy_channel": st["phy_channel"],
-				"ident":       st["ident"],
+				"serving":      st["serving"],
+				"signal":       st["signal"],
+				"carriers":     st["carriers"],
+				"nr_ca_count":  st["nr_ca_count"],
+				"lte_ca_count": st["lte_ca_count"],
+				"total_bw_mhz": st["total_bw_mhz"],
+				"ca_summary":   st["ca_summary"],
+				"is_5ga":       st["is_5ga"],
+				"nr_rrc":       st["nr_rrc"],
+				"lte_rrc":      st["lte_rrc"],
+				"phy_channel":  st["phy_channel"],
+				"ident":        st["ident"],
 			}
 		}
+		rmnets := scanRmnetIfaces()
+		dataIface, _, _, dataApn, defIface := detectActiveCellularWithDefault(rmnets)
 		out := map[string]any{
-			"imeis": imeis,
-			"slot0": b.handleLockGet(0),
-			"slot1": b.handleLockGet(1),
-			"live0": summarizeLive(st0),
-			"live1": summarizeLive(st1),
+			"imeis":         imeis,
+			"data_iface":    dataIface,
+			"default_iface": defIface,
+			"data_apn":      dataApn,
+			"rmnets":        rmnets,
+			"slot0":         b.handleLockGet(0),
+			"slot1":         b.handleLockGet(1),
+			"live0":         summarizeLive(st0),
+			"live1":         summarizeLive(st1),
 		}
 		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 {
 			out["daemon_cgroup"] = readTrim(fmt.Sprintf("/proc/%d/cgroup", dpid))
@@ -608,13 +719,24 @@ func main() {
 		raw, _ := json.Marshal(cfg)
 		fmt.Printf("OK: %s\n", string(raw))
 	case "bootstrap":
+		detachPidFromAppCgroup(os.Getpid())
 		fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 		fresh := fs.Bool("fresh", false, "Wipe and reinstall OpenWrt rootfs from scratch")
 		mirror := fs.String("mirror", "", "Optional custom OpenWrt rootfs tarball URL")
 		noStart := fs.Bool("no-start", false, "Do not auto-start daemon after bootstrap")
+		offline := fs.Bool("offline", false, "Skip online apk package checks during in-place upgrade")
 		_ = fs.Parse(rest)
+		lockFile, err := acquireFileLock(filepath.Join(*baseDir, "run", "bootstrap.lock"), true)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "ERROR: another bootstrap is already running")
+			os.Exit(1)
+		}
+		defer func() {
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			lockFile.Close()
+		}()
 		stopDaemon(*baseDir)
-		if err := bootstrapOpenWrt(*baseDir, *fresh, *mirror, os.Stdout); err != nil {
+		if err := bootstrapOpenWrt(*baseDir, *fresh, *mirror, *offline, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 			os.Exit(1)
 		}

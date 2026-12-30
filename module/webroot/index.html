@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>Bixi OpenWrt — MIX Flip 2</title>
+<title>OpenWrt-KSU — Android 容器化 OpenWrt</title>
 <style>
   :root {
     --bg: #f4f6fa;
@@ -99,6 +99,10 @@
     max-height: 260px; overflow-y: auto; margin: 8px 0 0 0; white-space: pre-wrap; word-break: break-all;
   }
   .tip { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  .warn-banner {
+    display: none; margin-top: 8px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
+    background: rgba(217,119,6,.12); border: 1px solid rgba(217,119,6,.35); color: var(--warn);
+  }
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
     background: #111827; color: #fff; padding: 8px 16px; border-radius: 999px;
@@ -111,8 +115,8 @@
 <div class="wrap">
   <div class="header">
     <div>
-      <h1 class="title">Bixi OpenWrt</h1>
-      <div class="sub">OpenWrt 25.12.7 · Aurora 1.4.0 · MIX Flip 2 (HyperOS 4)</div>
+      <h1 class="title">OpenWrt-KSU</h1>
+      <div class="sub">OpenWrt 25.12.7 · Aurora 1.4.0 · 高通 Android KernelSU / SukiSU</div>
     </div>
     <span id="statusBadge" class="badge warn">检测中...</span>
   </div>
@@ -139,7 +143,7 @@
   <div class="card" id="bootstrapCard">
     <h2>容器部署与升级</h2>
     <div class="tip" id="bootstrapTip">
-      首次使用需一键拉取并验真 OpenWrt 25.12.7 ARM64 官方 RootFS（约 4 MB），原生安装 LuCI / ucode / Aurora 1.4.0 并叠加完整 bixi-openwrt 修改（保留 apk 装插件能力，全程不改系统分区、不影响硬件三绿）。
+      首次使用需一键拉取并验真 OpenWrt 25.12.7 ARM64 官方 RootFS（约 4 MB），原生安装 LuCI / ucode / Aurora 1.4.0 并叠加完整高通 QMI 桥接与仪表盘（保留 apk 装插件能力，全程不改系统分区、不影响硬件三绿）。
     </div>
     <div class="btns">
       <button class="ok" id="btnBootstrap" onclick="startBootstrap(false)">一键初始化 / 就地更新</button>
@@ -153,12 +157,15 @@
     <div class="row">
       <div>
         <div>热点局域网访问</div>
-        <div class="sub">开启个人热点时自动同步绑定热点网关 IP，供连接热点的电脑访问（永不监听公网蜂窝口）</div>
+        <div class="sub">开启个人热点时自动同步绑定热点网关 IP，供连接热点的设备访问（永不监听公网蜂窝口）</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="swLan" onchange="saveSettings()">
         <span class="slider"></span>
       </label>
+    </div>
+    <div class="warn-banner" id="pwdWarnBanner">
+      安全提示：当前 LuCI root 账号密码为空且已开启热点局域网访问。建议在 LuCI「系统 → 管理权」为 root 设置登录密码，防止热点内其他设备免密进入管理面板。
     </div>
     <div class="row">
       <div>
@@ -230,6 +237,33 @@ function ksuExec(cmd) {
   });
 }
 
+function startLogWatcher() {
+  if (gPollTimer) return;
+  const logBox = document.getElementById('logBox');
+  logBox.style.display = 'block';
+  gPollTimer = setInterval(async () => {
+    try {
+      const r = await ksuExec('tail -n 60 ' + RUN + '/bootstrap.log 2>/dev/null; echo "---RC---"; cat ' + RUN + '/bootstrap.done 2>/dev/null || true');
+      const parts = (r.stdout || '').split('---RC---');
+      logBox.textContent = (parts[0] || '').trim() || '等待输出...';
+      logBox.scrollTop = logBox.scrollHeight;
+      const rc = (parts[1] || '').trim();
+      if (rc !== '') {
+        clearInterval(gPollTimer);
+        gPollTimer = null;
+        document.getElementById('btnBootstrap').disabled = false;
+        document.getElementById('btnBootstrapFresh').disabled = false;
+        if (rc === '0') {
+          toast('初始化完成！点击上方打开 LuCI');
+        } else {
+          toast('初始化失败 (exit ' + rc + ')，请查看日志');
+        }
+        refreshStatus();
+      }
+    } catch (_) {}
+  }, 1500);
+}
+
 async function refreshStatus() {
   try {
     const res = await ksuExec(BIN + ' status-json');
@@ -238,18 +272,31 @@ async function refreshStatus() {
     gState = st;
 
     const badge = document.getElementById('statusBadge');
-    if (!st.installed) {
+    const isBootstrapping = !!st.bootstrapping;
+    if (isBootstrapping) {
       badge.className = 'badge warn';
-      badge.textContent = '待初始化';
-    } else if (st.container_running && st.bridge_ready) {
-      badge.className = 'badge ok';
-      badge.textContent = '运行中 :' + st.port;
+      badge.textContent = '初始化中...';
+      document.getElementById('btnBootstrap').disabled = true;
+      document.getElementById('btnBootstrapFresh').disabled = true;
+      startLogWatcher();
     } else {
-      badge.className = 'badge err';
-      badge.textContent = '已停止';
+      if (!gPollTimer) {
+        document.getElementById('btnBootstrap').disabled = false;
+        document.getElementById('btnBootstrapFresh').disabled = false;
+      }
+      if (!st.installed) {
+        badge.className = 'badge warn';
+        badge.textContent = '待初始化';
+      } else if (st.container_running && st.bridge_ready) {
+        badge.className = 'badge ok';
+        badge.textContent = '运行中 :' + st.port;
+      } else {
+        badge.className = 'badge err';
+        badge.textContent = '已停止';
+      }
     }
 
-    document.getElementById('vInstalled').textContent = st.installed ? ('已就绪 (OpenWrt ' + st.owrt_version + ')') : '尚未部署';
+    document.getElementById('vInstalled').textContent = st.installed ? ('已就绪 (OpenWrt ' + st.owrt_version + ')') : (isBootstrapping ? '正在部署...' : '尚未部署');
     document.getElementById('vDaemon').textContent = (st.daemon_running ? '在线 PID ' + st.daemon_pid : '离线') + (st.bridge_ready ? ' · Socket OK' : '');
     document.getElementById('vContainer').textContent = st.container_running ? ('运行中 PID ' + st.container_pid) : '未运行';
     document.getElementById('vLocalUrl').textContent = st.local_url || '—';
@@ -257,7 +304,15 @@ async function refreshStatus() {
 
     document.getElementById('swLan').checked = !!st.listen_lan;
     document.getElementById('swAuto').checked = !!st.auto_start;
-    document.getElementById('inPort').value = st.port || 8080;
+    const inPort = document.getElementById('inPort');
+    if (document.activeElement !== inPort) {
+      inPort.value = st.port || 8080;
+    }
+
+    const warnBanner = document.getElementById('pwdWarnBanner');
+    if (warnBanner) {
+      warnBanner.style.display = (st.installed && st.listen_lan && st.root_password_empty) ? 'block' : 'none';
+    }
 
     document.getElementById('btnOpenBrowser').disabled = !(st.installed && st.container_running);
     document.getElementById('btnOpenHere').disabled = !(st.installed && st.container_running);
@@ -271,8 +326,12 @@ async function refreshStatus() {
 async function openInBrowser() {
   const url = (gState && gState.local_url) || 'http://127.0.0.1:8080';
   try {
-    await ksuExec('LD_LIBRARY_PATH= /system/bin/am start -a android.intent.action.VIEW -d "' + url + '"');
-    toast('已拉起系统浏览器打开 ' + url);
+    const res = await ksuExec('LD_LIBRARY_PATH= /system/bin/am start -a android.intent.action.VIEW -d "' + url + '"');
+    if (res && res.errno === 0) {
+      toast('已拉起系统浏览器打开 ' + url);
+    } else {
+      window.location.href = url;
+    }
   } catch (e) {
     window.location.href = url;
   }
@@ -297,6 +356,10 @@ async function runCtrl(op) {
 
 async function saveSettings() {
   const port = parseInt(document.getElementById('inPort').value, 10) || 8080;
+  if (port < 1024 || port > 65535) {
+    toast('端口须在 1024–65535 之间');
+    return;
+  }
   const lan = document.getElementById('swLan').checked ? '1' : '0';
   const auto = document.getElementById('swAuto').checked ? '1' : '0';
   try {
@@ -321,25 +384,7 @@ async function startBootstrap(fresh) {
   const cmd = 'mkdir -p ' + RUN + ' && rm -f ' + RUN + '/bootstrap.done && (' + BIN + ' bootstrap ' + flag + ' >' + RUN + '/bootstrap.log 2>&1; echo $? >' + RUN + '/bootstrap.done) </dev/null >/dev/null 2>&1 &';
   try {
     await ksuExec(cmd);
-    clearInterval(gPollTimer);
-    gPollTimer = setInterval(async () => {
-      const r = await ksuExec('tail -n 60 ' + RUN + '/bootstrap.log 2>/dev/null; echo "---RC---"; cat ' + RUN + '/bootstrap.done 2>/dev/null || true');
-      const parts = (r.stdout || '').split('---RC---');
-      logBox.textContent = (parts[0] || '').trim() || '等待输出...';
-      logBox.scrollTop = logBox.scrollHeight;
-      const rc = (parts[1] || '').trim();
-      if (rc !== '') {
-        clearInterval(gPollTimer);
-        document.getElementById('btnBootstrap').disabled = false;
-        document.getElementById('btnBootstrapFresh').disabled = false;
-        if (rc === '0') {
-          toast('初始化完成！点击上方打开 LuCI');
-        } else {
-          toast('初始化失败 (exit ' + rc + ')，请查看日志');
-        }
-        refreshStatus();
-      }
-    }, 1500);
+    startLogWatcher();
   } catch (e) {
     document.getElementById('btnBootstrap').disabled = false;
     document.getElementById('btnBootstrapFresh').disabled = false;

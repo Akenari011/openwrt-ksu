@@ -1,23 +1,77 @@
-// Resident rate sampler for Xiaomi MIX Flip 2 (bixi) container.
+// Resident rate sampler for Android OpenWrt container (follows active default/WAN interface).
 // Require the match to cover the input: newer ucode may treat ^/$ as line anchors.
 function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : null; }
 
-import { readfile } from 'fs';
+import { readfile, glob } from 'fs';
 import { cursor } from 'uci';
 import { connect } from 'ubus';
+
+function valid_dev(name) {
+	return type(name) == 'string' && whole(name, /^[A-Za-z0-9_.:-]{1,15}$/) != null &&
+		readfile('/sys/class/net/' + name + '/statistics/rx_bytes') != null;
+}
+
+function iface_is_up(name) {
+	let fl = trim(readfile('/sys/class/net/' + name + '/flags') || '');
+	if (fl) {
+		let v = int(fl);
+		if (v != null) return (v & 1) != 0;
+	}
+	return trim(readfile('/sys/class/net/' + name + '/operstate') || '') == 'up';
+}
+
+function wan_json_dev() {
+	let raw = readfile('/tmp/unisoc-modem/wan.json');
+	if (!raw) return null;
+	try {
+		let obj = json(raw);
+		// Prefer Android's live default outbound interface (wlan0 when on Wi-Fi, rmnet_dataN when on cellular)
+		if (valid_dev(obj?.default_iface) && iface_is_up(obj.default_iface)) return obj.default_iface;
+		if (valid_dev(obj?.iface) && iface_is_up(obj.iface)) return obj.iface;
+		if (valid_dev(obj?.default_iface)) return obj.default_iface;
+		if (valid_dev(obj?.iface)) return obj.iface;
+	} catch (e) {}
+	return null;
+}
+
+function best_active_dev() {
+	let best = null, best_score = -1;
+	let cands = glob('/sys/class/net/rmnet_data*') || [];
+	if (valid_dev('wlan0')) push(cands, '/sys/class/net/wlan0');
+	for (let p in cands) {
+		let m = match(p, /\/([A-Za-z0-9_.:-]+)$/);
+		if (!m) continue;
+		let dev = m[1];
+		if (!iface_is_up(dev)) continue;
+		let rx = readfile(p + '/statistics/rx_bytes');
+		let tx = readfile(p + '/statistics/tx_bytes');
+		if (rx == null || tx == null) continue;
+		let total = (+trim(rx)) + (+trim(tx));
+		if (total > best_score) {
+			best_score = total;
+			best = dev;
+		}
+	}
+	return best;
+}
 
 export function sample() {
 	const cfg = cursor();
 	const iface = cfg.get('unisoc_modem', 'main', 'data_interface') || 'wan';
+	const wan_dev = wan_json_dev();
 	let status;
-	if (whole(iface, /^[A-Za-z0-9_]{1,32}$/)) {
+	if (!wan_dev && whole(iface, /^[A-Za-z0-9_]{1,32}$/)) {
 		try {
 			const bus = connect(null, 1);
 			status = bus?.call('network.interface.' + iface, 'status', {});
 		} catch (e) {}
 	}
-	const device = status?.l3_device || status?.device ||
-		cfg.get('unisoc_modem', 'main', 'data_device') || 'rmnet_data0';
+	const cfg_dev = cfg.get('unisoc_modem', 'main', 'data_device');
+	const device = wan_dev ||
+		(valid_dev(status?.l3_device) && iface_is_up(status.l3_device) ? status.l3_device : null) ||
+		(valid_dev(status?.device) && iface_is_up(status.device) ? status.device : null) ||
+		best_active_dev() ||
+		(valid_dev(cfg_dev) ? cfg_dev : 'rmnet_data0');
 	if (!whole(device, /^[A-Za-z0-9_.:-]{1,15}$/)) {
 		return {available:false};
 	}

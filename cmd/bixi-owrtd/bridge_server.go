@@ -20,6 +20,7 @@ const maxBridgeRequestBytes = 16384
 type BridgeServer struct {
 	baseDir             string
 	sockPath            string
+	sockIno             uint64
 	ln                  net.Listener
 	allowSelfUIDForTest bool
 }
@@ -37,6 +38,14 @@ func (b *BridgeServer) stateDir() string {
 	return d
 }
 
+func fileInode(path string) (uint64, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Lstat(path, &st); err != nil {
+		return 0, false
+	}
+	return st.Ino, true
+}
+
 func (b *BridgeServer) Start() error {
 	dir := filepath.Dir(b.sockPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -48,6 +57,9 @@ func (b *BridgeServer) Start() error {
 		return fmt.Errorf("listen %s: %w", b.sockPath, err)
 	}
 	_ = os.Chmod(b.sockPath, 0o660)
+	if ino, ok := fileInode(b.sockPath); ok {
+		b.sockIno = ino
+	}
 	b.ln = ln
 
 	go func() {
@@ -65,8 +77,14 @@ func (b *BridgeServer) Start() error {
 func (b *BridgeServer) Close() {
 	if b.ln != nil {
 		_ = b.ln.Close()
+		b.ln = nil
 	}
-	_ = os.Remove(b.sockPath)
+	// Only remove the socket path if it still points to our own inode (prevents restart race)
+	if b.sockIno != 0 {
+		if ino, ok := fileInode(b.sockPath); ok && ino == b.sockIno {
+			_ = os.Remove(b.sockPath)
+		}
+	}
 }
 
 func peerUID(conn net.Conn) (uint32, error) {
@@ -129,6 +147,10 @@ func (b *BridgeServer) serveConn(conn net.Conn) {
 		writeBridgeResp(conn, map[string]any{"ok": false, "error": "invalid JSON"})
 		return
 	}
+	switch strings.TrimSpace(jsonStr(req["action"])) {
+	case "lock_set", "sms_send", "modem_reset", "data_reconnect", "hotspot_set", "hotspot_config_set", "apn_set":
+		_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
+	}
 	resp := b.dispatch(req)
 	writeBridgeResp(conn, resp)
 }
@@ -164,6 +186,13 @@ func parseBoolArg(raw any) (bool, bool) {
 	case bool:
 		return v, true
 	case float64:
+		if v == 0 {
+			return false, true
+		}
+		if v == 1 {
+			return true, true
+		}
+	case int:
 		if v == 0 {
 			return false, true
 		}
@@ -206,12 +235,70 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
 		}
 		return b.handleSimPinGet(slot)
-	case "sim_pin_unlock":
-		return map[string]any{"ok": 0, "error": "请在 HyperOS 系统锁屏界面解锁 SIM PIN"}
+	case "sim_pin_unlock", "sim_pin_verify":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		return b.handleSimPinOp(slot, "unlock", jsonStr(req["pin"]), "", "")
+	case "sim_pin_set":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		op := strings.TrimSpace(jsonStr(req["op"]))
+		if op == "" {
+			if on, okBool := parseBoolArg(req["enabled"]); okBool {
+				if on {
+					op = "enable"
+				} else {
+					op = "disable"
+				}
+			}
+		}
+		pin := nonEmpty(jsonStr(req["pin"]), jsonStr(req["old_pin"]))
+		return b.handleSimPinOp(slot, op, pin, jsonStr(req["new_pin"]), jsonStr(req["puk"]))
+	case "sim_pin_change":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		oldPin := nonEmpty(jsonStr(req["old_pin"]), jsonStr(req["pin"]))
+		return b.handleSimPinOp(slot, "change", oldPin, jsonStr(req["new_pin"]), "")
+	case "sim_pin_unblock":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		return b.handleSimPinOp(slot, "unblock", "", jsonStr(req["new_pin"]), jsonStr(req["puk"]))
+	case "roaming_get":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		return b.handleRoamingGet(slot)
+	case "roaming_set":
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		on, okBool := parseBoolArg(req["enabled"])
+		if !okBool {
+			on, okBool = parseBoolArg(req["on"])
+		}
+		if !okBool {
+			return map[string]any{"ok": 0, "error": "enabled must be boolean"}
+		}
+		return b.handleRoamingSet(slot, on)
 	case "apn_get":
-		return b.handleApnGet()
+		hasSlot := req["slot"] != nil
+		slot, ok := parseSlotArg(req["slot"], 0)
+		if !ok {
+			return map[string]any{"ok": 0, "error": "slot must be 0 or 1"}
+		}
+		return b.handleApnGet(slot, hasSlot)
 	case "apn_set":
-		return b.handleApnSet()
+		return b.handleApnSet(req)
 	case "lock_get":
 		slot, ok := parseSlotArg(req["slot"], 0)
 		if !ok {
@@ -237,7 +324,11 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 	case "hotspot_config_get":
 		return b.handleHotspotConfigGet()
 	case "hotspot_config_set":
-		return b.handleHotspotConfigSet(req["config"])
+		cfg := req["config"]
+		if cfg == nil {
+			cfg = req
+		}
+		return b.handleHotspotConfigSet(cfg)
 	case "hotspot_set":
 		on, ok := parseBoolArg(req["on"])
 		if !ok {
@@ -245,21 +336,23 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 		}
 		return b.handleHotspotSet(on)
 	case "hotspot_kick":
-		return map[string]any{"ok": false, "error": "原厂热点踢下线请在 HyperOS 热点已连接设备列表中操作"}
+		return b.handleHotspotKick(jsonStr(req["mac"]))
 	case "hotspot_qr":
-		return map[string]any{"ok": false, "error": "为保护系统热点密码安全，请在 HyperOS 个人热点页面展示二维码"}
+		return b.handleHotspotQR()
 	case "hotspot_idle_get":
 		return b.handleHotspotIdleGet()
 	case "hotspot_idle_set":
 		return b.handleHotspotIdleSet(req["minutes"])
 
-	// Mobile data / radio
+	// Mobile data / radio / modem
 	case "data_set":
 		on, ok := parseBoolArg(req["on"])
 		if !ok {
 			return map[string]any{"ok": false, "error": "on must be boolean"}
 		}
 		return b.handleDataSet(on)
+	case "data_reconnect":
+		return b.handleDataReconnect()
 	case "data_sim_set":
 		slot, ok := parseSlotArg(req["slot"], 0)
 		if !ok {
@@ -271,9 +364,14 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 		if !ok {
 			return map[string]any{"ok": false, "error": "on must be boolean"}
 		}
-		return b.handleRadioSet(on)
+		hasSlot := req["slot"] != nil
+		slot, okSlot := parseSlotArg(req["slot"], 0)
+		if !okSlot {
+			return map[string]any{"ok": false, "error": "slot must be 0 or 1"}
+		}
+		return b.handleRadioSet(slot, hasSlot, on)
 	case "modem_reset":
-		return map[string]any{"ok": false, "error": "请使用飞行模式开关重置基带连接"}
+		return b.handleModemReset()
 
 	// SMS
 	case "sms_list":
@@ -309,7 +407,8 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 		}
 		return b.handleSmsSend(slot, jsonStr(req["num"]), jsonStr(req["text"]))
 	case "sms_delete":
-		return b.handleSmsDelete()
+		msgID := jsonInt(req["id"], -1)
+		return b.handleSmsDelete(msgID)
 
 	// TTL / Netperf / Accel / CPU / NFC / USB
 	case "ttl_get":

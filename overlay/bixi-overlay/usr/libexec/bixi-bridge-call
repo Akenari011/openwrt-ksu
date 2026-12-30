@@ -27,14 +27,20 @@ try {
     exit(2);
 }
 
-let timeout_ms = ARGV[1] ? int(ARGV[1]) : 18000;
-if (!timeout_ms || timeout_ms < 500) timeout_ms = 18000;
+let timeout_ms = ARGV[1] ? int(ARGV[1]) : 25000;
+if (!timeout_ms || timeout_ms < 500) timeout_ms = 25000;
 
 let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, timeout_ms);
 if (!peer) {
     print('{"ok":false,"error":"bridge socket unavailable"}\n');
     exit(1);
 }
+
+try {
+    let tv = [int(timeout_ms / 1000), (timeout_ms % 1000) * 1000];
+    peer.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv);
+    peer.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv);
+} catch (e) {}
 
 let wire = sprintf('%J\n', parsed_req);
 if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {

@@ -1,7 +1,7 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: MIT
-// bixi-sms: mu300-sms compatible adapter backed by /run/bixi-owrt/bridge.sock (org.dmail).
-// Contract verified against openwrt/luci-app-mu300/root/usr/libexec/rpcd/mu300dash:
+// bixi-sms: mu300-sms compatible adapter backed by /run/bixi-owrt/bridge.sock (Android mmssms.db + QMI WMS).
+// Contract verified against luci-app-mu300/root/usr/libexec/rpcd/mu300dash:
 //   bixi-sms list [page]
 //   bixi-sms show <id>
 //   bixi-sms send <num> <text>
@@ -52,10 +52,19 @@ function pad_left_num(n, width) {
     return str;
 }
 
+function norm_dir(d) {
+    return (d == 'out' || d == 'mo') ? 'mo' : 'mt';
+}
+
 function bridge_call(req_obj, timeout_ms) {
-    let tmo = timeout_ms || 18000;
+    let tmo = timeout_ms || 25000;
     let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, tmo);
     if (!peer) return { ok: false, error: 'bridge socket unavailable' };
+    try {
+        let tv = [int(tmo / 1000), (tmo % 1000) * 1000];
+        peer.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv);
+        peer.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv);
+    } catch (e) {}
     let wire = sprintf('%J\n', req_obj);
     if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
         peer.close();
@@ -90,7 +99,7 @@ function mirror_to_pool(messages, max_id) {
     let new_next = cur_next;
     let written = 0;
     for (let m in messages || []) {
-        if (!m || m.dir != 'in') continue;
+        if (!m || norm_dir(m.dir) != 'mt') continue;
         let id = int(m.id);
         if (id <= 0) continue;
         let path = msg_dir + '/' + sprintf('%06d', id);
@@ -99,7 +108,6 @@ function mirror_to_pool(messages, max_id) {
             let scts = replace('' + (m.time_iso || ''), /[\r\n]+/g, '');
             let rec = int(m.time || time());
             let body = '' + (m.text || '');
-            // sms-forward scans pool msg files for exact dir: mt (mobile-terminated).
             let content = 'dir: mt\n'
                 + 'from: ' + peer + '\n'
                 + 'received: ' + sprintf('%d', rec) + '\n'
@@ -122,18 +130,18 @@ function mirror_to_pool(messages, max_id) {
 function cmd_list(raw_page) {
     let page = raw_page ? int(raw_page) : 1;
     if (!page || page < 1) page = 1;
-    let resp = bridge_call({ action: 'sms_list', slot: SIM_SLOT, page: page }, 10000);
+    let resp = bridge_call({ action: 'sms_list', slot: SIM_SLOT, page: page }, 12000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_list failed');
     printf('pool: %d message(s), %d unread - page %d/%d (10 per page)\n',
         int(resp.total || 0), int(resp.unread || 0), int(resp.page || 1), int(resp.pages || 1));
     for (let m in resp.msgs || []) {
         // Exact column layout for rpcd/mu300dash m_sms_list awk parser:
-        // 1..7 id, 9..15 status, 17..19 dir, 21..38 peer, 40..64 iso25, 66.. preview
+        // 1..7 id, 9..15 status, 17..19 dir (mt/mo), 21..38 peer, 40..64 iso25, 66.. preview
         let id_col = pad_left_num(m.id, 7);
         let st_col = pad_right(m.status || 'read', 7);
-        let dir_col = pad_right(m.dir || 'in', 3);
+        let dir_col = pad_right(norm_dir(m.dir), 3);
         let peer_col = pad_right(m.peer || '', 18);
-        let tm_col = pad_right(m.time_iso || '1970-01-01 00:00:00+00:00', 25);
+        let tm_col = pad_right(m.time_iso || '1970-01-01 00:00:00+08:00', 25);
         let prev = replace('' + (m.preview || ''), /[\r\n\t]+/g, ' ');
         printf('%s %s %s %s %s %s\n', id_col, st_col, dir_col, peer_col, tm_col, prev);
     }
@@ -141,40 +149,47 @@ function cmd_list(raw_page) {
 
 function cmd_show(raw_id) {
     if (!raw_id || !match('' + raw_id, /^[0-9]+$/)) die('bad id');
-    let resp = bridge_call({ action: 'sms_show', slot: SIM_SLOT, id: int(raw_id) }, 10000);
+    let resp = bridge_call({ action: 'sms_show', slot: SIM_SLOT, id: int(raw_id) }, 12000);
     if (!resp || !resp.ok || !resp.msg) die(resp?.error || 'sms_show failed');
     let m = resp.msg;
+    let is_out = norm_dir(m.dir) == 'mo';
     printf('ID: %d\n', int(m.id));
-    printf('Direction: %s\n', m.dir == 'out' ? 'OUT' : 'IN');
+    printf('Direction: %s\n', is_out ? 'MO' : 'MT');
     printf('Status: %s\n', m.status || '');
-    printf('%s: %s\n', m.dir == 'out' ? 'To' : 'From', m.peer || '');
+    printf('%s: %s\n', is_out ? 'To' : 'From', m.peer || '');
     printf('Time: %s\n', m.time_iso || '');
-    printf('\n%s\n', m.text || '');
+    printf('---\n%s\n', m.text || '');
 }
 
 function cmd_send(num, text) {
     if (!num || !text) die('usage: bixi-sms send <num> <text>');
-    let resp = bridge_call({ action: 'sms_send', slot: SIM_SLOT, num: '' + num, text: '' + text }, 25000);
+    let resp = bridge_call({ action: 'sms_send', slot: SIM_SLOT, num: '' + num, text: '' + text }, 55000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_send failed');
-    printf('%s\n', resp.reply || 'queued');
+    printf('%s\n', resp.reply || 'sent');
 }
 
 function cmd_delete(raw_id) {
     if (!raw_id) die('bad id');
-    let id_val = (raw_id == 'all') ? 'all' : (match('' + raw_id, /^[0-9]+$/) ? int(raw_id) : null);
-    if (id_val == null) die('bad id');
-    let resp = bridge_call({ action: 'sms_delete', slot: SIM_SLOT, id: id_val }, 25000);
-    if (!resp || !resp.ok) die(resp?.error || 'sms_delete failed');
-    if (id_val == 'all') {
+    if (raw_id == 'all') {
+        // Protect system SMS DB from accidental mass wipe; only purge local forward pool
         let msg_dir = POOL_DIR + '/msg';
+        let cnt = 0;
         for (let name in fs.lsdir(msg_dir) || []) {
-            if (match(name, /^[0-9]+$/)) fs.unlink(msg_dir + '/' + name);
+            if (match(name, /^[0-9]+$/)) {
+                fs.unlink(msg_dir + '/' + name);
+                cnt++;
+            }
         }
-    } else {
-        let p = POOL_DIR + '/msg/' + sprintf('%06d', id_val);
-        if (fs.stat(p)) fs.unlink(p);
+        printf('deleted %d\n', cnt);
+        return;
     }
-    printf('deleted %d\n', int(resp.deleted || 0));
+    if (!match('' + raw_id, /^[0-9]+$/)) die('bad id');
+    let id_val = int(raw_id);
+    let resp = bridge_call({ action: 'sms_delete', slot: SIM_SLOT, id: id_val }, 20000);
+    if (!resp || !resp.ok) die(resp?.error || 'sms_delete failed');
+    let p = POOL_DIR + '/msg/' + sprintf('%06d', id_val);
+    if (fs.stat(p)) fs.unlink(p);
+    printf('deleted %d\n', int(resp.deleted || id_val));
 }
 
 function cmd_sync() {

@@ -42,7 +42,7 @@ return view.extend({
       </div>
     </div>
   </div>
-  <div class="mud-note" id="mud-sms-note">发送与同步经宿主机 dmail / QMI WMS 通道（支持双卡按当前查看卡槽收发）；删除单条请点击气泡右上角图标。</div>
+  <div class="mud-note" id="mud-sms-note">发送与同步经宿主机 QMI WMS / Android 短信数据库（支持双卡按当前查看卡槽收发）；删除单条请点击气泡右上角图标。</div>
 </div>`;
 		root.prepend(E('link', { rel: 'stylesheet', href: L.resource('view/mu300/sms.css') }));
 		M.localize(root);
@@ -64,7 +64,7 @@ return view.extend({
 		this.Q('sms-sync').onclick = function() {
 			var btn = this;
 			M.busy(btn, true);
-			M.toast('正在后台从宿主机 dmail / QMI 同步短信…', { type: 'busy' });
+			M.toast('正在后台从宿主机短信库同步短信…', { type: 'busy' });
 			L.resolveDefault(M.callSmsSync()).then(function() {
 				M.busy(btn, false);
 				M.toast('短信同步已开始，几秒后自动刷新。', { type: 'success' });
@@ -99,7 +99,7 @@ return view.extend({
 					if (!choice) return;
 					L.resolveDefault(M.callSmsDel(id, choice === 'sim')).then(function(r) {
 						r = r || {};
-						if (r.ok === false) { self.note(M.translate('删除失败') + (r.error ? ': ' + r.error : ''), 'error'); return; }
+						if (!r.ok) { self.note(M.translate('删除失败') + (r.error ? ': ' + r.error : ''), 'error'); return; }
 						delete self.cache[id];
 						self.note(choice === 'sim' ? '已删除（本地 + 宿主机）' : '已删除（仅本地）', 'success');
 						self.reload();

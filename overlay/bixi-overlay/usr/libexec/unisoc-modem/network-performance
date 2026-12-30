@@ -12,9 +12,14 @@ offload_reply() {
         try { obj = json(raw); } catch (e) {}
         if (type(obj) != "object") { print("{\"ok\":false,\"error\":\"offload_read_failed\"}\n"); exit(0); }
         if (!obj.ok) { print(sprintf("%J\n", obj)); exit(0); }
+        let mihomo_count = type(obj.mihomo_pids) == "array" ? length(obj.mihomo_pids) : (type(obj.mihomo_pids) == "int" ? obj.mihomo_pids : 0);
+        let mihomo_bound = type(obj.mihomo_affinity_applied) == "int"
+            ? obj.mihomo_affinity_applied
+            : (obj.mihomo_affinity_applied ? mihomo_count : 0);
         print(sprintf("%J\n", {
             ok: true,
             supported: true,
+            flow_offload_supported: obj.flow_offload_supported !== false,
             enabled: !!obj.flow_offload,
             master_enabled: !!obj.enabled,
             flow_offload: !!obj.flow_offload,
@@ -29,8 +34,8 @@ offload_reply() {
             irq_masks: type(obj.irq_masks) == "object" ? obj.irq_masks : {},
             flow_error: obj.flow_error ?? null,
             irq_rps_status: type(obj.irq_rps_status) == "object" ? obj.irq_rps_status : null,
-            mihomo_pids: obj.mihomo_pids ?? null,
-            mihomo_affinity_applied: obj.mihomo_affinity_applied ?? null
+            mihomo_pids: mihomo_count,
+            mihomo_affinity_applied: mihomo_bound
         }));
     '
 }

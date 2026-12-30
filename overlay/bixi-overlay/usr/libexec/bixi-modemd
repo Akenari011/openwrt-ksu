@@ -1,11 +1,12 @@
 #!/usr/bin/ucode
 // SPDX-License-Identifier: MIT
-// bixi-modemd: ubus mu300.modem bridge daemon for Xiaomi MIX Flip 2 (bixi).
+// bixi-modemd: ubus mu300.modem bridge daemon for Xiaomi MIX Flip 2 (bixi) & Qualcomm Android.
 // Reads live dual-SIM 5G-A QMI snapshots from the host Unix socket
 // (/run/bixi-owrt/bridge.sock) and publishes exact luci-app-mu300 schemas to:
-//   /tmp/unisoc-modem/{cell.json,sig.json}
+//   /tmp/unisoc-modem/{cell.json,sig.json,wan.json,hotspot.json}
 //   /tmp/unisoc-modem/sim1/{cell.json,sig.json}
 //   /run/mu300-registration/sim0.json, sim1.json (+ sim-power0/1)
+//   /run/mu300-data-sim-actual
 'use strict';
 
 import * as fs from 'fs';
@@ -18,8 +19,9 @@ const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.so
 const MODEM_DIR = getenv('MU300_DASH_DIR') || '/tmp/unisoc-modem';
 const REG_DIR = getenv('MU300_REGISTRATION_DIR') || '/run/mu300-registration';
 const EQUIP_DIR = getenv('MU300_EQUIPMENT_DIR') || '/run/unisoc-modem-equipment';
+const DATA_SIM_ACTUAL = '/run/mu300-data-sim-actual';
 const UBUS_SOCK = getenv('MU300_UBUS_SOCKET');
-const BRIDGE_TIMEOUT_MS = 9000;
+const BRIDGE_TIMEOUT_MS = 12000;
 const MAX_RESP_BYTES = 262144;
 
 let bus = null;
@@ -64,6 +66,21 @@ function write_atomic(path, data) {
     return false;
 }
 
+function write_text_atomic(path, txt) {
+    let tmp = path + '.part';
+    if (fs.writefile(tmp, txt)) {
+        fs.rename(tmp, path);
+        return true;
+    }
+    return false;
+}
+
+function write_active_data_sim(slot) {
+    if (slot == 0 || slot == 1 || slot === '0' || slot === '1') {
+        write_text_atomic(DATA_SIM_ACTUAL, '' + int(slot) + '\n');
+    }
+}
+
 function write_equipment(imeis) {
     if (type(imeis) != 'array') return;
     let has_any = false;
@@ -75,13 +92,11 @@ function write_equipment(imeis) {
     let boot_id = trim(fs.readfile('/proc/sys/kernel/random/boot_id') || '');
     if (!length(boot_id)) return;
     mkdir_p(EQUIP_DIR);
-    let tmp_id = EQUIP_DIR + '/boot_id.part';
-    if (fs.writefile(tmp_id, boot_id + '\n')) fs.rename(tmp_id, EQUIP_DIR + '/boot_id');
+    write_text_atomic(EQUIP_DIR + '/boot_id', boot_id + '\n');
     for (let idx = 0; idx < 2; idx++) {
         let v = imeis[idx];
         if (type(v) == 'string' && match(v, /^[0-9]{15}$/)) {
-            let p = EQUIP_DIR + '/imei' + idx;
-            if (fs.writefile(p + '.part', v + '\n')) fs.rename(p + '.part', p);
+            write_text_atomic(EQUIP_DIR + '/imei' + idx, v + '\n');
         }
     }
 }
@@ -89,7 +104,7 @@ function write_equipment(imeis) {
 function write_registration(slot, state) {
     mkdir_p(REG_DIR);
     let s_int = int(slot);
-    let norm = (state in ['ready', 'locked', 'absent']) ? state : 'unknown';
+    let norm = (state in ['ready', 'locked', 'absent']) ? state : (state == 'puk_locked' ? 'locked' : 'unknown');
     write_atomic(REG_DIR + '/sim' + slot + '.json', { slot: s_int, state: norm });
     let pwr = REG_DIR + '/sim-power' + slot;
     if (norm in ['ready', 'locked', 'absent']) {
@@ -116,7 +131,7 @@ function build_mu300_payloads(slot, snap) {
     let wds = snap.wds || {};
     let fw = snap.firmware || {};
 
-    let nr_carrier = null, nr_carriers = [], lte_carrier = null, lte_ca = false;
+    let nr_carrier = null, nr_carriers = [], lte_carrier = null, lte_carriers = [], lte_ca = false;
     for (let c in carriers) {
         if (c.rat == 'NR') {
             push(nr_carriers, {
@@ -132,12 +147,24 @@ function build_mu300_payloads(slot, snap) {
             });
             if (!nr_carrier || (c.role == 'PCC' && nr_carrier.role != 'PCC')) nr_carrier = c;
         } else if (c.rat == 'LTE') {
-            if (!lte_carrier) lte_carrier = c;
-            else lte_ca = true;
+            push(lte_carriers, {
+                role: c.role ?? null,
+                band: c.band ?? null,
+                band_name: c.band_name ?? (c.band ? ('B' + c.band) : null),
+                earfcn: c.arfcn ?? null,
+                pci: c.pci ?? null,
+                bw_mhz: carrier_bw_mhz(c),
+                bandwidth: c.bandwidth ?? null,
+                freq_mhz: c.freq_mhz ?? null,
+                state: c.state ?? null
+            });
+            if (!lte_carrier || (c.role == 'PCC' && lte_carrier.role != 'PCC')) lte_carrier = c;
+            if (length(lte_carriers) >= 2) lte_ca = true;
         }
     }
     let nr_ca_count = type(snap.nr_ca_count) == 'int' ? snap.nr_ca_count : (length(nr_carriers) > 0 ? length(nr_carriers) : null);
     let nr_ca = (nr_ca_count != null && nr_ca_count >= 2) || length(nr_carriers) >= 2;
+    let lte_ca_count = type(snap.lte_ca_count) == 'int' ? snap.lte_ca_count : (length(lte_carriers) > 0 ? length(lte_carriers) : null);
 
     let nr_cl = cl.nr || null;
     let lte_cl = cl.lte || null;
@@ -172,8 +199,9 @@ function build_mu300_payloads(slot, snap) {
         rrc: snap.nr_rrc ?? null,
         lte_rrc: snap.lte_rrc ?? null,
         ca_count: nr_ca_count,
+        total_bw_mhz: snap.total_bw_mhz ?? null,
         ca_summary: snap.ca_summary ?? null,
-        is_5ga: !!(nr && nr_ca),
+        is_5ga: !!(nr && (nr_ca || snap.is_5ga === true)),
         nr_ca: !!(nr && nr_ca),
         carriers: nr_carriers,
         air_max_dl_mbps: wds.air_max_dl_mbps ?? null,
@@ -199,7 +227,9 @@ function build_mu300_payloads(slot, snap) {
             enb: lte_full_cid != null ? int(lte_full_cid / 256) : null,
             cid: l_gci,
             tac: serving.lte_tac != null ? sprintf('%x', serving.lte_tac) : '',
-            ca: lte_ca ? 'DL_CA' : ''
+            ca_count: lte_ca_count,
+            ca: lte_ca ? sprintf('%dCC', length(lte_carriers)) : '',
+            carriers: lte_carriers
         };
         if (!lte.band && !lte.earfcn && lte.rsrp == null) lte = null;
     }
@@ -233,11 +263,7 @@ function build_mu300_payloads(slot, snap) {
     let dl_rate = wds.ambr_dl_mbps ?? wds.air_max_dl_mbps ?? null;
     let ul_rate = wds.ambr_ul_mbps ?? wds.air_max_ul_mbps ?? null;
     if (qci != null || dl_rate != null || ul_rate != null) {
-        qos = {
-            qci,
-            dl: dl_rate,
-            ul: ul_rate
-        };
+        qos = { qci, dl: dl_rate, ul: ul_rate };
     }
     let neigh = (type(cl.neighbors) == 'array' && length(cl.neighbors) > 0) ? cl.neighbors : null;
     let id_in = snap.ident || {};
@@ -309,6 +335,24 @@ function query_bridge(req_obj, done) {
     if (!reader) return finish('uloop handle failed');
 }
 
+function publish_wan_json(dmail, wds_apn, ts, fallback_slot) {
+    if (!dmail) return;
+    let act_slot = dmail.active_slot != null ? int(dmail.active_slot) : int(fallback_slot);
+    write_active_data_sim(act_slot);
+    write_atomic(MODEM_DIR + '/wan.json', {
+        ts: ts || time(),
+        active_slot: act_slot,
+        apn: dmail.data_apn || wds_apn || null,
+        dns: type(dmail.data_dns) == 'array' ? dmail.data_dns : [],
+        since: dmail.data_since ?? null,
+        iface: dmail.data_interface || null,
+        default_iface: dmail.default_interface || dmail.data_interface || null,
+        data_enabled: dmail.data_enabled ?? null,
+        data_state: dmail.data_state ?? null,
+        up: dmail.data_enabled === true && dmail.data_state == 'connected'
+    });
+}
+
 function run_collect(slot, mode, on_done) {
     if (in_flight[slot]) {
         if (on_done) on_done({ busy: 1, error: 'busy' });
@@ -336,17 +380,9 @@ function run_collect(slot, mode, on_done) {
             write_atomic(dir + '/cell.json', built.cell);
             write_equipment(resp.imeis);
             if (resp.dmail && (resp.dmail.active_slot == null || '' + resp.dmail.active_slot == slot)) {
-                let wds_apn = resp.wds?.apn ?? null;
-                write_atomic(MODEM_DIR + '/wan.json', {
-                    ts: built.sig.ts,
-                    apn: resp.dmail.data_apn || wds_apn || null,
-                    dns: type(resp.dmail.data_dns) == 'array' ? resp.dmail.data_dns : [],
-                    since: resp.dmail.data_since ?? null,
-                    iface: resp.dmail.data_interface ?? null,
-                    data_enabled: resp.dmail.data_enabled ?? null,
-                    data_state: resp.dmail.data_state ?? null,
-                    up: resp.dmail.data_enabled === true
-                });
+                publish_wan_json(resp.dmail, resp.wds?.apn ?? null, built.sig.ts, slot);
+            } else if (resp.dmail && resp.dmail.active_slot != null) {
+                write_active_data_sim(resp.dmail.active_slot);
             }
             if (slot == '0') {
                 query_bridge({ action: 'hotspot_status' }, (h_err, h_resp) => {
@@ -394,8 +430,6 @@ function ubus_setup() {
             call: (req) => req.reply(status_reply())
         },
         signal: {
-            // uhttpd injects ubus_rpc_session after ACL check; declare it here
-            // so native ubus HTTP RPC does not reject valid calls.
             args: { slot: '', ubus_rpc_session: '' },
             call: (req, msg) => {
                 msg ??= req.args;
@@ -435,16 +469,16 @@ uloop.signal('SIGINT', stop);
 mkdir_p(MODEM_DIR);
 mkdir_p(REG_DIR);
 ubus_setup();
+
 // Seed initial snapshots once at startup without polling timers.
-uloop.timer(500, () => {
+uloop.timer(400, () => {
     run_collect('0', 'full', null);
     if (sim_slots_cfg() >= 2) {
-        uloop.timer(200, () => run_collect('1', 'full', null));
+        uloop.timer(250, () => run_collect('1', 'full', null));
     }
 });
 
-// Incrementally mirror incoming dmail SMS into both mu300 pools every 15s so
-// sms-forward run picks up new messages without blocking the ubus loop.
+// Incrementally mirror incoming Android SMS into mu300 pools so sms-forward picks up new messages.
 function sync_sms_slot(slot) {
     let key = '' + slot;
     if (sms_jobs[key] || stopping) return;
@@ -462,25 +496,22 @@ function refresh_wan_snapshot() {
     query_bridge({ action: 'dmail_info' }, (err, resp) => {
         wan_refreshing = false;
         if (err || !resp || !resp.ok) return;
-        let path = MODEM_DIR + '/wan.json';
-        let cur = {};
-        try { cur = json(fs.readfile(path) || '{}') || {}; } catch (e) {}
-        cur.ts = time();
-        cur.data_enabled = resp.data_enabled ?? null;
-        cur.data_state = resp.data_state ?? null;
-        cur.up = resp.data_enabled === true;
-        if (resp.data_interface) cur.iface = resp.data_interface;
-        if (resp.data_apn) cur.apn = resp.data_apn;
-        if (type(resp.data_dns) == 'array') cur.dns = resp.data_dns;
-        write_atomic(path, cur);
+        publish_wan_json(resp, null, time(), resp.active_slot ?? 0);
     });
 }
 
-sms_timer = uloop.timer(15000, function() {
+function trigger_periodic() {
     if (stopping) return;
     sync_sms_slot(0);
-    sync_sms_slot(1);
+    if (sim_slots_cfg() >= 2) sync_sms_slot(1);
     refresh_wan_snapshot();
+}
+
+// Run first SMS + WAN sync shortly after startup (1.2s), then every 15s.
+uloop.timer(1200, trigger_periodic);
+sms_timer = uloop.timer(15000, function() {
+    if (stopping) return;
+    trigger_periodic();
     if (sms_timer) sms_timer.set(15000);
 });
 uloop.run();

@@ -1,13 +1,13 @@
 #!/system/bin/sh
-# SukiSU / KernelSU / Magisk installer for Bixi OpenWrt (Xiaomi MIX Flip 2 / SM8750)
+# SukiSU / KernelSU / Magisk installer for OpenWrt-KSU (Qualcomm Android Containerized OpenWrt)
 SKIPUNZIP=0
 
 if [ "$ARCH" != "arm64" ]; then
-    abort "! Bixi OpenWrt requires arm64 (aarch64) device."
+    abort "! OpenWrt-KSU requires an arm64 (aarch64) device."
 fi
 
 BASE="/data/adb/bixi_openwrt"
-ui_print "- Installing Bixi OpenWrt (OpenWrt 25.12.7 + Aurora 1.4.0 + bixi-openwrt)"
+ui_print "- Installing OpenWrt-KSU (OpenWrt 25.12.7 + Aurora 1.4.0 + QMI Native Bridge)"
 ui_print "- Staging runtime binary and bundled assets into $BASE ..."
 
 # Stop running instance cleanly before updating binary/assets
@@ -19,6 +19,8 @@ fi
 mkdir -p "$BASE/bin" "$BASE/assets/apks" "$BASE/state" "$BASE/run/hotspot" "$BASE/cache"
 chmod 0750 "$BASE" "$BASE/run" "$BASE/state"
 
+# Remove existing binary before copying to avoid ETXTBSY if an old instance lingered
+rm -f "$BASE/bin/bixi-owrtd" 2>/dev/null || true
 cp -f "$MODPATH/bin/bixi-owrtd" "$BASE/bin/bixi-owrtd"
 chmod 0755 "$BASE/bin/bixi-owrtd"
 
@@ -37,11 +39,11 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/bin/bixi-owrtd" 0 0 0755
 
 if [ -x "$BASE/rootfs/usr/libexec/bixi-container-init" ] && [ -d "$BASE/rootfs/www/luci-static/aurora" ]; then
-    ui_print "- Existing OpenWrt rootfs detected; refreshing overlay in-place (configs preserved)..."
-    "$BASE/bin/bixi-owrtd" bootstrap --no-start || ui_print "! Overlay refresh deferred; run bootstrap after reboot."
+    ui_print "- Existing OpenWrt rootfs detected; refreshing overlay offline in-place (configs preserved)..."
+    "$BASE/bin/bixi-owrtd" bootstrap --no-start --offline || ui_print "! Overlay refresh deferred; run bootstrap after reboot."
 else
     ui_print "- Base assets staged! After reboot:"
-    ui_print "  1. Tap 'Open' on Bixi OpenWrt in SukiSU -> tap 'One-Click Initialize'"
+    ui_print "  1. Tap 'Open' on OpenWrt-KSU in SukiSU/KernelSU -> tap 'One-Click Initialize'"
     ui_print "  2. Or run in root shell: $BASE/bin/bixi-owrtd bootstrap"
 fi
 

@@ -40,25 +40,43 @@ func isRootfsInstalled(rootfs string) bool {
 
 func syncResolvConf(rootfs string) {
 	dnsList := detectAndroidDNS()
-	if len(dnsList) == 0 {
-		dnsList = []string{"223.5.5.5", "119.29.29.29", "8.8.8.8"}
+	seen := map[string]bool{}
+	merged := make([]string, 0, len(dnsList)+3)
+	for _, d := range dnsList {
+		d = strings.TrimSpace(d)
+		if d != "" && !seen[d] {
+			seen[d] = true
+			merged = append(merged, d)
+		}
+	}
+	for _, fb := range []string{"223.5.5.5", "119.29.29.29", "8.8.8.8"} {
+		if !seen[fb] {
+			seen[fb] = true
+			merged = append(merged, fb)
+		}
 	}
 	var b strings.Builder
-	for _, d := range dnsList {
+	for _, d := range merged {
 		b.WriteString("nameserver ")
 		b.WriteString(d)
 		b.WriteByte('\n')
 	}
-	dst := filepath.Join(rootfs, "etc", "resolv.conf")
-	_ = os.MkdirAll(filepath.Dir(dst), 0o755)
-	// Remove if symlink (OpenWrt defaults /etc/resolv.conf -> /tmp/resolv.conf)
-	if fi, err := os.Lstat(dst); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
-		_ = os.Remove(dst)
+	content := b.String()
+
+	writeIfChanged := func(dst string, dirPerm os.FileMode) {
+		_ = os.MkdirAll(filepath.Dir(dst), dirPerm)
+		if fi, err := os.Lstat(dst); err == nil && (fi.Mode()&os.ModeSymlink != 0) {
+			_ = os.Remove(dst)
+		} else if cur, err := os.ReadFile(dst); err == nil && string(cur) == content {
+			return
+		}
+		tmp := dst + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o644); err == nil {
+			_ = os.Rename(tmp, dst)
+		}
 	}
-	_ = os.WriteFile(dst, []byte(b.String()), 0o644)
-	tmpDst := filepath.Join(rootfs, "tmp", "resolv.conf")
-	_ = os.MkdirAll(filepath.Dir(tmpDst), 0o777)
-	_ = os.WriteFile(tmpDst, []byte(b.String()), 0o644)
+	writeIfChanged(filepath.Join(rootfs, "etc", "resolv.conf"), 0o755)
+	writeIfChanged(filepath.Join(rootfs, "tmp", "resolv.conf"), 0o777)
 }
 
 func bindMount(src, dst string, rec, ro bool) error {
@@ -89,9 +107,47 @@ func bindMount(src, dst string, rec, ro bool) error {
 	return nil
 }
 
+// enterRootfs tries a clean private pivot_root so /proc/mounts only exposes container mounts,
+// and falls back seamlessly to chroot if Android's rootfs mount type disallows pivot_root.
+func enterRootfs(rootfs string) error {
+	putOld := filepath.Join(rootfs, ".pivot_old")
+	if err := syscall.Mount(rootfs, rootfs, "", syscall.MS_BIND|syscall.MS_REC, ""); err == nil {
+		if err := os.MkdirAll(putOld, 0o700); err == nil {
+			if err := syscall.PivotRoot(rootfs, putOld); err == nil {
+				if err := os.Chdir("/"); err == nil {
+					_ = syscall.Unmount("/.pivot_old", syscall.MNT_DETACH)
+					_ = os.Remove("/.pivot_old")
+					return nil
+				}
+			}
+			_ = os.Remove(putOld)
+		}
+	}
+	if err := syscall.Chroot(rootfs); err != nil {
+		return fmt.Errorf("chroot %s: %w", rootfs, err)
+	}
+	if err := os.Chdir("/"); err != nil {
+		return fmt.Errorf("chdir /: %w", err)
+	}
+	return nil
+}
+
+func resolveContainerExe(exe string) string {
+	if strings.Contains(exe, "/") {
+		return exe
+	}
+	for _, dir := range []string{"/usr/sbin", "/usr/bin", "/sbin", "/bin"} {
+		cand := filepath.Join(dir, exe)
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	return exe
+}
+
 // runContainerInit runs inside a fresh CLONE_NEWNS|CLONE_NEWUTS namespace via re-exec.
 // It makes the mount tree rslave (zero leakage to host Android global mount namespace),
-// bind-mounts kernel/runtime directories, chroots into rootfs, and execs target argv.
+// bind-mounts kernel/runtime directories, enters rootfs, and execs target argv.
 func runContainerInit(baseDir string, cmdArgs []string) error {
 	detachPidFromAppCgroup(os.Getpid())
 
@@ -113,7 +169,7 @@ func runContainerInit(baseDir string, cmdArgs []string) error {
 	_ = syscall.Sethostname([]byte("bixi-openwrt"))
 	syncResolvConf(rootfs)
 
-	// NOTE: Never touch rootfs/var/* before chroot because OpenWrt's /var is an absolute symlink -> /tmp!
+	// NOTE: Never touch rootfs/var/* before entering rootfs because OpenWrt's /var is an absolute symlink -> /tmp!
 	for _, d := range []string{"proc", "sys", "dev", "dev/pts", "tmp", "run", "run/bixi-owrt", "run/bixi-hotspot"} {
 		_ = os.MkdirAll(filepath.Join(rootfs, d), 0o755)
 	}
@@ -140,20 +196,18 @@ func runContainerInit(baseDir string, cmdArgs []string) error {
 		_ = bindMount("/dev/pts", filepath.Join(rootfs, "dev", "pts"), false, false)
 	}
 
-	if err := syscall.Chroot(rootfs); err != nil {
-		return fmt.Errorf("chroot %s: %w", rootfs, err)
-	}
-	if err := os.Chdir("/"); err != nil {
-		return fmt.Errorf("chdir /: %w", err)
+	if err := enterRootfs(rootfs); err != nil {
+		return err
 	}
 
 	if len(cmdArgs) == 0 {
 		cmdArgs = []string{"/usr/libexec/bixi-container-init"}
 	}
-	exe := cmdArgs[0]
+	exe := resolveContainerExe(cmdArgs[0])
 	env := []string{
 		"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=/root",
+		"TZ=CST-8",
 		"TERM=" + getenvDefault("TERM", "xterm-256color"),
 		"BIXI_OWRT_BRIDGE_SOCK=/run/bixi-owrt/bridge.sock",
 		"BIXI_OWRT_ANDROID_HOST=1",
@@ -166,7 +220,7 @@ func runContainerInit(baseDir string, cmdArgs []string) error {
 	return syscall.Exec(exe, cmdArgs, env)
 }
 
-func startContainerCmd(baseDir string, extraEnv []string, cmdArgs []string) *exec.Cmd {
+func startContainerCmd(baseDir string, extraEnv []string, cmdArgs []string, setpgid bool) *exec.Cmd {
 	self, err := os.Executable()
 	if err != nil {
 		self = filepath.Join(baseDir, "bin", "bixi-owrtd")
@@ -176,11 +230,12 @@ func startContainerCmd(baseDir string, extraEnv []string, cmdArgs []string) *exe
 	cmd := exec.Command(self, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Unshareflags: syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS,
-		Setpgid:      true,
+		Setpgid:      setpgid,
 	}
 	env := []string{
 		"PATH=/system/bin:/vendor/bin:/data/adb/ksu/bin",
 		"HOME=/root",
+		"TZ=CST-8",
 		"TERM=" + getenvDefault("TERM", "xterm-256color"),
 	}
 	env = append(env, extraEnv...)
@@ -189,7 +244,8 @@ func startContainerCmd(baseDir string, extraEnv []string, cmdArgs []string) *exe
 }
 
 func runInContainer(baseDir string, cmdArgs []string, stdout, stderr io.Writer, stdin io.Reader) error {
-	cmd := startContainerCmd(baseDir, nil, cmdArgs)
+	// setpgid=false so interactive `shell`/`exec` keeps the caller's controlling TTY foreground pgrp
+	cmd := startContainerCmd(baseDir, nil, cmdArgs, false)
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Stdin = stdin
@@ -382,7 +438,14 @@ func extractTarGz(tarPath, dstDir string) error {
 				return err
 			}
 		case tar.TypeLink:
-			linkTarget := filepath.Join(cleanRoot, strings.TrimPrefix(filepath.Clean(hdr.Linkname), "/"))
+			cleanLink := strings.TrimPrefix(filepath.Clean(hdr.Linkname), "/")
+			if cleanLink == ".." || strings.HasPrefix(cleanLink, "../") {
+				return fmt.Errorf("unsafe tar hardlink: %s", hdr.Linkname)
+			}
+			linkTarget := filepath.Join(cleanRoot, cleanLink)
+			if !strings.HasPrefix(linkTarget, cleanRoot+string(os.PathSeparator)) {
+				return fmt.Errorf("tar hardlink escapes root: %s", hdr.Linkname)
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
@@ -423,6 +486,9 @@ func copyFileOrSymlink(src, dst string, lfi os.FileInfo) error {
 	if err := out.Close(); err != nil && cerr == nil {
 		cerr = err
 	}
+	if cerr == nil {
+		_ = os.Chmod(dst, lfi.Mode().Perm())
+	}
 	return cerr
 }
 
@@ -457,8 +523,26 @@ func copyTree(src, dst string) error {
 	})
 }
 
-func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, logw io.Writer) error {
+func stageBundledApks(apksDir, rootfs string) int {
+	stageDir := filepath.Join(rootfs, "root", "bixi-apks")
+	_ = os.RemoveAll(stageDir)
+	_ = os.MkdirAll(stageDir, 0o755)
+	count := 0
+	if entries, err := os.ReadDir(apksDir); err == nil {
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".apk") {
+				if err := copyTree(filepath.Join(apksDir, e.Name()), filepath.Join(stageDir, e.Name())); err == nil {
+					count++
+				}
+			}
+		}
+	}
+	return count
+}
+
+func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, offline bool, logw io.Writer) error {
 	rootfs := filepath.Join(baseDir, "rootfs")
+	runDir := filepath.Join(baseDir, "run")
 	cacheDir := filepath.Join(baseDir, "cache")
 	assetsDir := filepath.Join(baseDir, "assets")
 	overlayTar := filepath.Join(assetsDir, "overlay.tar.gz")
@@ -467,13 +551,16 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, logw io.Writ
 	if _, err := os.Stat(overlayTar); err != nil {
 		return fmt.Errorf("missing bundled overlay archive: %s", overlayTar)
 	}
+	if err := os.MkdirAll(runDir, 0o750); err != nil {
+		return err
+	}
 
 	upgrade := !fresh && isRootfsInstalled(rootfs)
 	var keepDir string
 	if upgrade {
-		fmt.Fprintln(logw, "==> Existing OpenWrt rootfs detected: performing in-place upgrade (preserving user configs, SMS pool, traffic history)")
+		fmt.Fprintln(logw, "==> Existing OpenWrt rootfs detected: performing in-place upgrade (preserving user configs, SMS pool, battery/traffic history, crontabs)")
 		var err error
-		keepDir, err = os.MkdirTemp(filepath.Join(baseDir, "run"), "keep-*")
+		keepDir, err = os.MkdirTemp(runDir, "keep-*")
 		if err != nil {
 			return err
 		}
@@ -481,11 +568,12 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, logw io.Writ
 		preserve := []string{
 			"etc/config",
 			"etc/shadow",
+			"etc/crontabs",
 			"etc/mu300/sms",
+			"etc/mu300/battery",
 			"etc/unisoc-modem/forward",
 			"etc/unisoc-modem/lock-state.d",
 			"etc/unisoc-modem/traffic",
-			"var/lib/unisoc-traffic",
 		}
 		for _, p := range preserve {
 			src := filepath.Join(rootfs, p)
@@ -513,19 +601,8 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, logw io.Writ
 			return fmt.Errorf("extract rootfs: %w", err)
 		}
 		seedTempCABundle(rootfs)
-		// Copy pre-verified Aurora APKs into container staging dir
-		stageDir := filepath.Join(rootfs, "root", "bixi-apks")
-		_ = os.MkdirAll(stageDir, 0o755)
-		if entries, err := os.ReadDir(apksDir); err == nil {
-			for _, e := range entries {
-				if strings.HasSuffix(e.Name(), ".apk") {
-					_ = copyTree(filepath.Join(apksDir, e.Name()), filepath.Join(stageDir, e.Name()))
-				}
-			}
-		}
-		// Use fast domestic mirrors with automatic fallback & retry; avoid --no-cache on apk add
-		// because re-fetching all 6 packages.adb concurrently via uclient-fetch easily hits EOF.
-		fmt.Fprintln(logw, "==> Installing LuCI, ucode, Aurora 1.4.0, curl, msmtp, sqlite3-cli inside container...")
+		stageBundledApks(apksDir, rootfs)
+		fmt.Fprintln(logw, "==> Installing LuCI, ucode, Aurora 1.4.0, ip-full, conntrack, curl, msmtp, sqlite3-cli inside container...")
 		installScript := `
 set -e
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -535,7 +612,7 @@ if [ -f "$FEED_FILE" ]; then
     cp "$FEED_FILE" /tmp/distfeeds.list.orig
 fi
 
-PKGS="luci luci-i18n-base-zh-cn ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket rpcd-mod-ucode jsonfilter flock curl ca-bundle openssl-util msmtp sqlite3-cli"
+PKGS="luci luci-i18n-base-zh-cn ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket rpcd-mod-ucode jsonfilter flock curl ca-bundle openssl-util msmtp sqlite3-cli ip-full conntrack"
 MIRRORS="https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt https://downloads.openwrt.org"
 
 installed=0
@@ -579,7 +656,7 @@ rm -f /var/cache/apk/*.apk 2>/dev/null || true
 	}
 
 	// Overlay luci-app-mu300 + bixi/overlay + Android adapters
-	fmt.Fprintln(logw, "==> Applying luci-app-mu300 + bixi/overlay (all stage5-r6 fixes preserved)...")
+	fmt.Fprintln(logw, "==> Applying luci-app-mu300 + openwrt-ksu overlay...")
 	if err := extractTarGz(overlayTar, rootfs); err != nil {
 		return fmt.Errorf("extract overlay: %w", err)
 	}
@@ -588,30 +665,60 @@ rm -f /var/cache/apk/*.apk 2>/dev/null || true
 		_ = copyTree(keepDir, rootfs)
 	}
 
-	// Ensure sqlite3-cli / openssl-util / msmtp exist on upgrade too
+	// On upgrade: sync bundled offline APKs (Aurora theme) and optionally fill missing online packages
 	if upgrade {
-		checkScript := `
+		apkCnt := stageBundledApks(apksDir, rootfs)
+		offlineVal := "0"
+		if offline {
+			offlineVal = "1"
+		}
+		checkScript := fmt.Sprintf(`
 set -e
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+if [ "%d" -gt 0 ] && ls /root/bixi-apks/*.apk >/dev/null 2>&1; then
+    apk add --allow-untrusted --no-network /root/bixi-apks/*.apk || true
+fi
+rm -rf /root/bixi-apks
+if [ "%s" = "1" ]; then
+    exit 0
+fi
 missing=""
-for p in openssl-util msmtp sqlite3-cli; do
+for p in openssl-util msmtp sqlite3-cli ip-full conntrack; do
     apk info -e "$p" >/dev/null 2>&1 || missing="$missing $p"
 done
 if [ -n "$missing" ]; then
-    apk update || true
-    apk add $missing || apk add $missing || true
-    rm -f /var/cache/apk/*.apk 2>/dev/null || true
+    echo "==> Installing missing upgrade packages:$missing"
+    FEED_FILE="/etc/apk/repositories.d/distfeeds.list"
+    [ -f "$FEED_FILE" ] && cp "$FEED_FILE" /tmp/distfeeds.list.orig
+    MIRRORS="https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt https://downloads.openwrt.org"
+    ok=0
+    for m in $MIRRORS; do
+        if [ -f /tmp/distfeeds.list.orig ]; then
+            sed "s|https://downloads.openwrt.org|$m|g" /tmp/distfeeds.list.orig > "$FEED_FILE"
+        fi
+        apk update || true
+        if apk add $missing; then
+            ok=1
+            break
+        fi
+    done
+    rm -f /tmp/distfeeds.list.orig /var/cache/apk/*.apk 2>/dev/null || true
+    if [ "$ok" != "1" ]; then
+        echo "WARN: unable to fetch optional upgrade packages ($missing); continuing with existing rootfs" >&2
+    fi
 fi
-`
+`, apkCnt, offlineVal)
 		_ = runInContainer(baseDir, []string{"/bin/sh", "-c", checkScript}, logw, logw, nil)
 	}
 
-	// Configure uhttpd, Aurora theme, zh_cn, CST-8, trimmed stock menus (preserving user settings)
+	// Configure uhttpd, default Aurora theme/zh_cn (preserving user customizations), CST-8, trimmed menus, storage skip list
 	cfg := loadRuntimeConfig(baseDir)
-	fmt.Fprintf(logw, "==> Finalizing UCI config (Aurora theme, zh_cn, port %d)...\n", cfg.Port)
+	fmt.Fprintf(logw, "==> Finalizing UCI config (port %d)...\n", cfg.Port)
 	cfgScript := fmt.Sprintf(`
 set -e
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-mkdir -p /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/unisoc-modem/forward /etc/config /etc/rc.d
+mkdir -p /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/mu300/battery /etc/unisoc-modem/forward /etc/config /etc/rc.d /etc/crontabs
+printf "CST-8\n" > /etc/TZ
 if [ -f /etc/config/unisoc_modem ]; then
     [ -n "$(uci -q get unisoc_modem.main.sms_command 2>/dev/null || true)" ] || uci set unisoc_modem.main.sms_command="/usr/libexec/bixi-sms"
     [ -n "$(uci -q get unisoc_modem.main.sms_pool 2>/dev/null || true)" ] || uci set unisoc_modem.main.sms_pool="/etc/mu300/sms"
@@ -625,14 +732,16 @@ uci -q delete uhttpd.main.listen_https || true
 uci set uhttpd.main.redirect_https="0"
 uci commit uhttpd
 [ -f /etc/config/luci ] || printf "config core main\nconfig internal themes\n" > /etc/config/luci
-uci set luci.main.mediaurlbase="/luci-static/aurora"
-uci set luci.main.lang="zh_cn"
+[ -n "$(uci -q get luci.main.mediaurlbase 2>/dev/null || true)" ] || uci set luci.main.mediaurlbase="/luci-static/aurora"
+[ -n "$(uci -q get luci.main.lang 2>/dev/null || true)" ] || uci set luci.main.lang="zh_cn"
 uci set luci.themes.Aurora="/luci-static/aurora"
 uci commit luci
 if [ ! -f /etc/config/system ] || ! uci -q get system.@system[0] >/dev/null 2>&1; then
     printf "config system\n\toption hostname 'bixi-openwrt'\n\toption timezone 'CST-8'\n\toption zonename 'Asia/Shanghai'\n" > /etc/config/system
 else
-    uci set system.@system[0].hostname="bixi-openwrt"
+    [ -n "$(uci -q get system.@system[0].hostname 2>/dev/null || true)" ] || uci set system.@system[0].hostname="bixi-openwrt"
+    [ -n "$(uci -q get system.@system[0].timezone 2>/dev/null || true)" ] || uci set system.@system[0].timezone="CST-8"
+    [ -n "$(uci -q get system.@system[0].zonename 2>/dev/null || true)" ] || uci set system.@system[0].zonename="Asia/Shanghai"
     uci commit system
 fi
 if [ -d /usr/share/luci/menu.d ]; then
@@ -645,17 +754,41 @@ if [ -d /usr/share/luci/menu.d ]; then
   }
 }
 JSON
-    rm -f /usr/share/luci/menu.d/luci-app-firewall.json 2>/dev/null || true
-    if [ -f /usr/share/luci/menu.d/luci-mod-system.json ] && command -v ucode >/dev/null 2>&1; then
+    rm -f /usr/share/luci/menu.d/luci-app-firewall.json /usr/share/luci/menu.d/luci-app-attendedsysupgrade.json /usr/share/luci/menu.d/luci-app-uhttpd.json 2>/dev/null || true
+    if command -v ucode >/dev/null 2>&1; then
         ucode -e '
             import * as fs from "fs";
-            let p = "/usr/share/luci/menu.d/luci-mod-system.json";
-            let d = json(fs.readfile(p) || "{}");
-            for (let k in ["admin/system/reboot", "admin/system/startup", "admin/system/mounts", "admin/system/leds"])
-                delete d[k];
-            fs.writefile(p, sprintf("%%.2J\n", d));
+            function trimMenu(p, keys) {
+                if (!fs.stat(p)) return;
+                let d = json(fs.readfile(p) || "{}");
+                for (let k in keys) delete d[k];
+                fs.writefile(p, sprintf("%%.2J\n", d));
+            }
+            trimMenu("/usr/share/luci/menu.d/luci-mod-system.json", [
+                "admin/system/reboot",
+                "admin/system/startup",
+                "admin/system/mounts",
+                "admin/system/leds",
+                "admin/system/flash",
+                "admin/system/admin/dropbear",
+                "admin/system/admin/sshkeys"
+            ]);
+            trimMenu("/usr/share/luci/menu.d/luci-mod-status.json", [
+                "admin/status/nftables"
+            ]);
         ' 2>/dev/null || true
     fi
+fi
+if [ -f /www/luci-static/resources/view/status/include/25_storage.js ] && command -v ucode >/dev/null 2>&1; then
+    ucode -e '
+        import * as fs from "fs";
+        let p = "/www/luci-static/resources/view/status/include/25_storage.js";
+        let s = fs.readfile(p) || "";
+        if (s && index(s, "/run/bixi-owrt") < 0 && index(s, "MountSkipList") >= 0) {
+            let n = replace(s, "MountSkipList = [", "MountSkipList = [\x27/run/bixi-owrt\x27, \x27/run/bixi-hotspot\x27, ");
+            if (n != s) fs.writefile(p, n);
+        }
+    ' 2>/dev/null || true
 fi
 rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 `, cfg.Port)
@@ -663,7 +796,7 @@ rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 		return fmt.Errorf("uci finalize failed: %w", err)
 	}
 
-	fmt.Fprintln(logw, "==> Bootstrap COMPLETE! OpenWrt 25.12.7 + Aurora 1.4.0 + bixi-openwrt is ready.")
+	fmt.Fprintln(logw, "==> Bootstrap COMPLETE! OpenWrt 25.12.7 + Aurora 1.4.0 + openwrt-ksu is ready.")
 	return nil
 }
 

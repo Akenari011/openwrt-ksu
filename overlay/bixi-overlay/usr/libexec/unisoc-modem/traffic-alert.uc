@@ -35,7 +35,12 @@ export function project(s,quota,runtime,wan,slot,now) {
 };
 
 export function active_slot() {
-    for (let path in [getenv('MU300_TRAFFIC_CARD') || '/sys/module/sipc_wwan/parameters/card','/run/mu300-data-sim-actual']) {
+    const WAN_JSON=getenv('MU300_WAN_JSON') || '/tmp/unisoc-modem/wan.json';
+    try {
+        let wan=json(fs.readfile(WAN_JSON) || '{}') || {};
+        if (wan.active_slot==0 || wan.active_slot==1) return int(wan.active_slot);
+    } catch(e) {}
+    for (let path in ['/run/mu300-data-sim-actual', getenv('MU300_TRAFFIC_CARD') || '/sys/module/sipc_wwan/parameters/card']) {
         let value=trim(fs.readfile(path) || '');
         if (value in ['0','1']) return int(value);
     }
@@ -52,10 +57,21 @@ function wan_status(iface,slot) {
     for (let cand in [wan.iface, cfg.get('unisoc_modem','main','sim'+devslot+'_device'), cfg.get('unisoc_modem','main','data_device'), 'rmnet_data'+devslot]) {
         if (type(cand)=='string' && cand && cand!='wan' && whole(cand,/^[a-zA-Z0-9_.:-]{1,15}$/) && fs.stat(NET+'/'+cand)) { dev=cand; break; }
     }
-    let operstate=dev ? trim(fs.readfile(NET+'/'+dev+'/operstate') || '') : '';
-    let carrier=dev ? trim(fs.readfile(NET+'/'+dev+'/carrier') || '') : '';
-    let link_up=(operstate=='up' || carrier=='1');
-    if (wan.data_enabled===false) link_up=false;
+    let link_up=false;
+    if (dev) {
+        let fl=trim(fs.readfile(NET+'/'+dev+'/flags') || '');
+        if (fl) {
+            let v=int(fl);
+            if (v!=null) link_up=(v & 1)!=0;
+        }
+        if (!link_up) {
+            let oper=trim(fs.readfile(NET+'/'+dev+'/operstate') || '');
+            let carrier=trim(fs.readfile(NET+'/'+dev+'/carrier') || '');
+            link_up=(oper=='up' || carrier=='1');
+        }
+    }
+    if (wan.data_enabled===false || wan.data_state=='disabled') link_up=false;
+    else if (wan.data_state=='connected' || wan.up===true) link_up=true;
     let up=!!link_up && wan.data_enabled!==false;
     return {up:up, pending:false, autostart:up, l3_device:dev, device:dev};
 }
@@ -66,7 +82,7 @@ export function attach(bus,name,status,active) {
     const boot=trim(fs.readfile('/proc/sys/kernel/random/boot_id') || '');
     const event_id=trim(fs.readfile('/proc/sys/kernel/random/uuid') || '') || boot+':'+time();
     let object, revision=0, lease_active=false, lease;
-    function read(path) { let text=fs.readfile(path); return text==null?{}:json(text); }
+    function read(path) { let text=fs.readfile(path); if (text==null) return {}; try { return json(text); } catch(e) { return {}; } }
     function snapshot() {
         let generation=revision, slot=active(), state;
         try {
@@ -96,7 +112,6 @@ export function attach(bus,name,status,active) {
     }
     function publish() { object=bus.publish(name+'-alerts',{get:{call:snapshot}},subscriptions); }
     lease=uloop.timer(-1,()=>{
-        // Reauthenticate native SSE sessions without replacing the accounting RPC object.
         object.remove();lease_active=false;publish();
     });
     publish();

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Safe read-only logread shim for containerized OpenWrt on Android.
+# Never touches host /dev/log or /proc/kmsg; only displays container/daemon runtime logs.
+set -u
+
+LINES=0
+FILTER=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -l) shift; LINES="${1:-0}" ;;
+        -e) shift; FILTER="${1:-}" ;;
+        -f|-F|-S|-P|-h|-u|-r|-p|-t)
+            case "$1" in -F|-S|-P|-r|-p) shift ;; esac
+            ;;
+    esac
+    shift 2>/dev/null || break
+done
+
+emit_logs() {
+    if [ -r /run/bixi-owrt/daemon.log ]; then
+        sed 's/^/[daemon] /' /run/bixi-owrt/daemon.log
+    fi
+    if [ -r /run/bixi-owrt/container.log ]; then
+        sed 's/^/[container] /' /run/bixi-owrt/container.log
+    fi
+}
+
+if [ -n "$FILTER" ]; then
+    if [ "$LINES" -gt 0 ] 2>/dev/null; then
+        emit_logs | grep -E "$FILTER" 2>/dev/null | tail -n "$LINES"
+    else
+        emit_logs | grep -E "$FILTER" 2>/dev/null || true
+    fi
+else
+    if [ "$LINES" -gt 0 ] 2>/dev/null; then
+        emit_logs | tail -n "$LINES"
+    else
+        emit_logs
+    fi
+fi
+exit 0

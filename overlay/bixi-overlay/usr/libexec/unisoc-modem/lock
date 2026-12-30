@@ -20,20 +20,20 @@ qs() {
 validate_apply() {
     case "${1:-}" in
         mode)
-            case "${2:-}" in auto|4g|sa|nsa) return 0 ;; *) echo "unsupported mode" >&2; return 1 ;; esac ;;
+            case "${2:-}" in auto|5g|134|auto_no2g|no2g|152|4g|lte|sa|nsa|nr_only|5g_only|nr_sa) return 0 ;; *) echo "unsupported mode" >&2; return 1 ;; esac ;;
         endc)
-            case "${2:-}" in on|off) return 0 ;; *) echo "unsupported endc value" >&2; return 1 ;; esac ;;
+            case "${2:-}" in on|off|1|0|true|false) return 0 ;; *) echo "unsupported endc value" >&2; return 1 ;; esac ;;
         cell)
             case "${2:-}" in
-                ""|auto|off|all|lte|nr) return 0 ;;
+                ""|auto|off|all|lte|nr|off-lte|off-nr) return 0 ;;
                 lte:*|nr:*) return 0 ;;
                 *) echo "unsupported cell lock value" >&2; return 1 ;;
             esac ;;
         reset)
             return 0 ;;
-        lte|nr)
+        lte|nr|nr_sa|nr_nsa)
             case "${2:-}" in
-                ""|auto|default) return 0 ;;
+                ""|auto|default|all) return 0 ;;
             esac
             if printf '%s' "${2:-}" | grep -Eq '^[0-9]{1,4}(,[0-9]{1,4})*$'; then
                 return 0
@@ -43,7 +43,7 @@ validate_apply() {
         auto_apply)
             case "${2:-}" in on|off|1|0|true|false) return 0 ;; *) echo "auto_apply must be on/off" >&2; return 1 ;; esac ;;
         volte|vonr)
-            echo "lock kind '$1' is not supported by bixi-qmi-menu yet" >&2
+            echo "原厂 HyperOS 请在系统 SIM 卡设置中开关 VoLTE/VoNR" >&2
             return 1 ;;
         *)
             echo "unknown lock kind" >&2

@@ -392,5 +392,249 @@ func TestPickEffectiveBandMasks(t *testing.T) {
 	}
 }
 
+func TestBuildSmsSubmitPDUs(t *testing.T) {
+	// 1. Short GSM-7 single part to national short code
+	pdus, err := buildSmsSubmitPDUs("10086", "Hello OpenWrt 123", 1)
+	if err != nil {
+		t.Fatalf("gsm7 single failed: %v", err)
+	}
+	if len(pdus) != 1 {
+		t.Fatalf("expected 1 pdu, got %d", len(pdus))
+	}
+	// First byte = SCA length 0x00, second byte = FO 0x11 (no UDHI)
+	if len(pdus[0]) < 10 || pdus[0][0] != 0x00 || (pdus[0][1]&0x40) != 0 {
+		t.Fatalf("unexpected gsm7 header: %x", pdus[0][:minInt(len(pdus[0]), 8)])
+	}
+
+	// 2. Short UCS-2 Chinese single part to international number
+	pdusZh, err := buildSmsSubmitPDUs("+8613800138000", "测试短信 5G-A", 2)
+	if err != nil {
+		t.Fatalf("ucs2 single failed: %v", err)
+	}
+	if len(pdusZh) != 1 {
+		t.Fatalf("expected 1 ucs2 pdu, got %d", len(pdusZh))
+	}
+	// Verify international TON/NPI 0x91 at offset 4 (SCA=0, FO=1, MR=2, DA-len=3, TON=4)
+	if pdusZh[0][4] != 0x91 {
+		t.Fatalf("expected TON/NPI 0x91, got 0x%02x", pdusZh[0][4])
+	}
+
+	// 3. Long Chinese > 70 runes -> multi-part UCS-2 with UDH (UDHI=0x40)
+	longZh := strings.Repeat("高通骁龙测试", 15) // 90 runes -> 2 parts (max 67 per part)
+	partsZh, err := buildSmsSubmitPDUs("10086", longZh, 0x42)
+	if err != nil {
+		t.Fatalf("ucs2 multipart failed: %v", err)
+	}
+	if len(partsZh) != 2 {
+		t.Fatalf("expected 2 ucs2 parts for 90 runes, got %d", len(partsZh))
+	}
+	for idx, p := range partsZh {
+		if (p[1] & 0x40) == 0 {
+			t.Fatalf("part %d missing UDHI flag: fo=0x%02x", idx, p[1])
+		}
+		// Locate UDH (05 00 03 ref total seq) inside PDU
+		found := false
+		for i := 0; i+6 <= len(p); i++ {
+			if p[i] == 0x05 && p[i+1] == 0x00 && p[i+2] == 0x03 && p[i+3] == 0x42 && p[i+4] == 2 && p[i+5] == byte(idx+1) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("part %d missing expected 8-bit concat UDH: %x", idx, p)
+		}
+	}
+
+	// 4. Long ASCII > 160 chars -> safe UCS-2 multi-part (67 units/part => 3 parts for 200 chars)
+	longAscii := strings.Repeat("A", 200)
+	partsAscii, err := buildSmsSubmitPDUs("10086", longAscii, 0x19)
+	if err != nil {
+		t.Fatalf("long ascii multipart failed: %v", err)
+	}
+	if len(partsAscii) != 3 {
+		t.Fatalf("expected 3 safe UCS-2 parts for 200 chars, got %d", len(partsAscii))
+	}
+	for idx, p := range partsAscii {
+		if (p[1] & 0x40) == 0 {
+			t.Fatalf("ascii part %d missing UDHI flag", idx)
+		}
+	}
+}
+
+func TestParseQmiUimCardStatus(t *testing.T) {
+	// Build synthetic TLV 0x10 with 2 cards:
+	// Card 0: Present, READY (appState=7), PIN1 disabled (pin1State=3, pin=3, puk=10)
+	// Card 1: Present, SIM PIN (appState=2), PIN1 enabled-not-verified (pin1State=1, pin=2, puk=10)
+	var b []byte
+	b = append(b, 0x00, 0x00) // gwPri: card 0, app 0
+	b = append(b, 0xff, 0xff) // 1xPri
+	b = append(b, 0x00, 0x01) // gwSec: card 1, app 0 (little-endian uint16 0x0100)
+	b = append(b, 0xff, 0xff) // 1xSec
+	b = append(b, 2)          // 2 cards
+
+	// Card 0 header: state=1(present), upin=0, upin_ret=0, upuk_ret=0, err=0, app_count=1
+	b = append(b, 1, 0, 0, 0, 0, 1)
+	// Card 0 App 0: type=2(USIM), state=7(READY), perso_state=0, perso_feat=0, perso_ret=0, perso_unblk=0, aid_len=2
+	b = append(b, 2, 7, 0, 0, 0, 0, 2, 0xa0, 0x00)
+	// univ_pin=0, pin1_state=3(disabled), pin1_ret=3, puk1_ret=10, pin2_state=0, pin2_ret=3, puk2_ret=10
+	b = append(b, 0, 3, 3, 10, 0, 3, 10)
+
+	// Card 1 header: state=1(present), app_count=1
+	b = append(b, 1, 0, 0, 0, 0, 1)
+	// Card 1 App 0: type=2(USIM), state=2(PIN1_OR_UPIN_REQ), aid_len=0
+	b = append(b, 2, 2, 0, 0, 0, 0, 0)
+	// pin1_state=1(enabled not verified), pin1_ret=2, puk1_ret=10
+	b = append(b, 0, 1, 2, 10, 0, 3, 10)
+
+	st := parseQmiUimCardStatus((&qmiMessage{ID: uimMsgGetCardStatus}).with(0x10, b))
+	if !st[0].Present || !st[0].Powered || st[0].State != "READY" || st[0].PinEnabled == nil || *st[0].PinEnabled {
+		t.Fatalf("unexpected card 0 status: %+v", st[0])
+	}
+	if !st[1].Present || st[1].State != "SIM PIN" || st[1].PinEnabled == nil || !*st[1].PinEnabled || st[1].PinRetries != 2 || st[1].PukRetries != 10 {
+		t.Fatalf("unexpected card 1 status: %+v", st[1])
+	}
+
+	// Power-down + Absent card test
+	var b2 []byte
+	b2 = append(b2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2)
+	b2 = append(b2, 2, 0, 0, 0, 1, 0) // card 0: error_state=2, errCode=1 (POWER_DOWN), 0 apps
+	b2 = append(b2, 0, 0, 0, 0, 0, 0) // card 1: ABSENT, 0 apps
+	st2 := parseQmiUimCardStatus((&qmiMessage{ID: uimMsgGetCardStatus}).with(0x10, b2))
+	if !st2[0].Present || st2[0].Powered || st2[0].State != "POWER_DOWN" {
+		t.Fatalf("expected card 0 POWER_DOWN, got %+v", st2[0])
+	}
+	if st2[1].Present || st2[1].State != "ABSENT" {
+		t.Fatalf("expected card 1 ABSENT, got %+v", st2[1])
+	}
+}
+
+func TestDefaultNrScsForBand(t *testing.T) {
+	cases := []struct {
+		band  int
+		arfcn uint32
+		want  uint32
+	}{
+		{1, 428000, 15},
+		{3, 368000, 15},
+		{28, 155000, 15},
+		{41, 504990, 30},
+		{78, 627264, 30},
+		{79, 720000, 30},
+		{257, 2070000, 120},
+	}
+	for _, tc := range cases {
+		if got := defaultNrScsForBand(tc.band, tc.arfcn); got != tc.want {
+			t.Fatalf("band=%d arfcn=%d: got %d kHz, want %d kHz", tc.band, tc.arfcn, got, tc.want)
+		}
+	}
+}
+
+func TestParseConnectivityRoutesActiveSection(t *testing.T) {
+	sample := `Active default network: 105
+Current Networks:
+  NetworkAgentInfo{network{105} handle{451234} ni{WIFI CONNECTED extra: "HomeWiFi"} Score(60) lp{{InterfaceName: wlan0 LinkAddresses: [ 192.168.1.50/24 ] Routes: [ 0.0.0.0/0 -> 192.168.1.1 wlan0 ]}} nc{[ Transports: WIFI Capabilities: INTERNET&VALIDATED ]}}
+  NetworkAgentInfo{network{104} handle{449999} ni{MOBILE[NR_SA] CONNECTED extra: ims} Score(10) lp{{InterfaceName: rmnet_data1 LinkAddresses: [ 10.99.0.2/30 ] Routes: [ ]}} nc{[ Transports: CELLULAR Capabilities: IMS ]}}
+  NetworkAgentInfo{network{106} handle{451888} ni{MOBILE[NR_SA] CONNECTED extra: 3gnet} Score(50) lp{{InterfaceName: rmnet_data2 LinkAddresses: [ 10.22.33.44/30, 2408:8450:1:2::3/64 ] Routes: [ 0.0.0.0/0 -> 10.22.33.45 rmnet_data2 ]}} nc{[ Transports: CELLULAR Capabilities: INTERNET&VALIDATED ]}}
+LocalLogs:
+  2026-12-30 NetworkAgentInfo{network{100} ni{MOBILE[LTE] CONNECTED extra: cmnet} lp{{InterfaceName: rmnet_data0 LinkAddresses: [ 10.0.0.1/30 ]}} nc{[ Transports: CELLULAR Capabilities: INTERNET ]}}
+`
+	rmnets := []rmnetInfo{
+		{Name: "rmnet_data0", IPv4: "10.0.0.1"},
+		{Name: "rmnet_data1", IPv4: "10.99.0.2"},
+		{Name: "rmnet_data2", IPv4: "10.22.33.44", IPv6: "2408:8450:1:2::3"},
+	}
+	cellIf, ip4, ip6, apn, defIf := parseConnectivityRoutes(sample, rmnets)
+	if cellIf != "rmnet_data2" || ip4 != "10.22.33.44" || ip6 != "2408:8450:1:2::3" {
+		t.Fatalf("expected active rmnet_data2, got iface=%q ip4=%q ip6=%q", cellIf, ip4, ip6)
+	}
+	if apn != "3gnet" {
+		t.Fatalf("expected APN 3gnet (ignoring Wi-Fi SSID, IMS, and LocalLogs), got %q", apn)
+	}
+	if defIf != "wlan0" {
+		t.Fatalf("expected default interface wlan0, got %q", defIf)
+	}
+}
+
+func TestBuildEffectiveQmiCarriersSaAndNsaEdgeCases(t *testing.T) {
+	// Case A: Pure 5G SA with stale 0x00AC LTE CA cache -> must NOT misclassify as NSA or leak stale LTE carriers
+	stSA := &qmiLiveStatus{
+		OK: true,
+		RfBands: []qmiRfBandEntry{
+			{Radio: nasRadio5GNR, BandEnum: 269, Channel: 627264, HasBW: true, BWCode: 17},
+		},
+		LteCaCells: []qmiLteCaCell{
+			{Primary: true, BandEnum: 122, Channel: 1850, PCI: 120, BWCode: 5, State: 2},
+		},
+	}
+	buildEffectiveQmiCarriers(stSA)
+	if stSA.LteCACount != 0 {
+		t.Fatalf("stale 0x00AC leaked into 5G SA: lteCount=%d carriers=%+v", stSA.LteCACount, stSA.Carriers)
+	}
+	if stSA.NrCACount != 1 || len(stSA.Carriers) != 1 || stSA.Carriers[0]["band"] != 78 {
+		t.Fatalf("unexpected 5G SA carriers: %+v", stSA.Carriers)
+	}
+
+	// Case B: 5G NSA (both LTE + NR active in RfBands) -> LTE and NR keep separate PCI/BW
+	stNSA := &qmiLiveStatus{
+		OK: true,
+		RfBands: []qmiRfBandEntry{
+			{Radio: nasRadioLTE, BandEnum: 122, Channel: 1850, HasBW: true, BWCode: 5},
+			{Radio: nasRadio5GNR, BandEnum: 269, Channel: 627264, HasBW: true, BWCode: 17},
+		},
+		Phy: qmiPhyChannel{HasRadio: true, Radio: nasRadio5GNR, HasPCI: true, PCI: 777, HasBW: true, BWCode: 17},
+	}
+	buildEffectiveQmiCarriers(stNSA)
+	if stNSA.NrCACount != 1 || stNSA.LteCACount != 1 {
+		t.Fatalf("expected 1 NR + 1 LTE in NSA, got nr=%d lte=%d carriers=%+v", stNSA.NrCACount, stNSA.LteCACount, stNSA.Carriers)
+	}
+	var nrCarrier, lteCarrier map[string]any
+	for _, c := range stNSA.Carriers {
+		if c["rat"] == "NR" {
+			nrCarrier = c
+		} else if c["rat"] == "LTE" {
+			lteCarrier = c
+		}
+	}
+	if nrCarrier == nil || nrCarrier["pci"] != 777 {
+		t.Fatalf("expected NR PCI 777, got %+v", nrCarrier)
+	}
+	if lteCarrier == nil || lteCarrier["pci"] == 777 {
+		t.Fatalf("NR PCI must NOT bleed into LTE anchor carrier: %+v", lteCarrier)
+	}
+}
+
+func TestParseSoftApXML(t *testing.T) {
+	xmlWPA3 := `<SoftAp>
+<string name="SSID">MixFlip&amp;7</string>
+<string name="Passphrase">SecretPass99</string>
+<int name="SecurityType" value="2" />
+<int name="Band" value="2" />
+<boolean name="HiddenSSID" value="true" />
+</SoftAp>`
+	cfg := parseSoftApXML(xmlWPA3)
+	if !cfg.Found || cfg.SSID != "MixFlip&7" || cfg.Passphrase != "SecretPass99" || cfg.Security != "wpa2-wpa3" || cfg.Band != "a" || !cfg.Hidden {
+		t.Fatalf("unexpected WPA2/WPA3 XML parse: %+v", cfg)
+	}
+
+	xmlOpen6G := `<SoftAp>
+<string name="WifiSsid">&quot;Guest6G&quot;</string>
+<int name="SecurityType" value="0" />
+<int name="Bands" value="4" />
+<boolean name="HiddenSSID" value="false" />
+</SoftAp>`
+	cfg2 := parseSoftApXML(xmlOpen6G)
+	if !cfg2.Found || cfg2.SSID != "Guest6G" || cfg2.Security != "open" || cfg2.Band != "6ghz" || cfg2.Hidden {
+		t.Fatalf("unexpected Open 6G XML parse: %+v", cfg2)
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+
 
 

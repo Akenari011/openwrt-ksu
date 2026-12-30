@@ -5,6 +5,7 @@ function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : 
 import { readfile, writefile, open, rename, unlink, mkdir, lsdir } from 'fs';
 
 const ROOT = getenv('UNISOC_BATTERY_ROOT') || '';
+const IS_ANDROID_HOST = getenv('BIXI_OWRT_ANDROID_HOST') == '1';
 const PROFILE = json(readfile(ROOT + '/usr/share/unisoc-battery-history/profile.json') || '{}');
 if (!(PROFILE.family in ['e5', 'mu300'])) die('battery-history: invalid family profile\n');
 const FAMILY = PROFILE.family, PS = ROOT + '/sys/class/power_supply';
@@ -21,11 +22,22 @@ let acc = null, trimmed = 0;
 function text(p) { let s = readfile(p); return s == null ? null : trim(s); }
 function int_of(p) { let s = text(p); return s != null && whole(s, /^-?[0-9]+$/) ? int(s) : null; }
 function mounted() { return ROOT ? !!readfile(ROOT + '/mounted') : true; }
+
 function present() {
     let board = getenv('UNISOC_BATTERY_BOARD') || text(ROOT + '/run/mu300/device') || '';
-    // Stock battery-less F50/V50 expose an FGU with synthetic values. Keep the
-    // existing MU300 hardware identity rule; never show those as real batteries.
     if (FAMILY == 'mu300' && board in ['f50', 'v50']) { BAT = ''; BATS = []; return false; }
+
+    // CRITICAL on Android dual-cell devices: /sys/class/power_supply/battery already reports
+    // the aggregated pack voltage/current/capacity. Never sum it together with underlying bq27z561-* / bms nodes!
+    if (IS_ANDROID_HOST) {
+        let agg = PS + '/battery';
+        if (text(agg + '/type') == 'Battery' && text(agg + '/present') != '0' && int_of(agg + '/capacity') != null) {
+            BATS = [agg];
+            BAT = agg;
+            return true;
+        }
+    }
+
     let names = ['bq27z561-0', 'bq27z561-1', 'battery', 'sc27xx-fgu', ...(lsdir(PS) || [])], seen = {}, found = [];
     for (let name in names) {
         if (seen[name]) continue; seen[name] = true;
@@ -38,6 +50,7 @@ function present() {
     BAT = length(found) ? found[0] : '';
     return length(found) > 0;
 }
+
 function read_cells() {
     if (!length(BATS)) present();
     let samples = [], vsum = 0, vn = 0, ua_sum = 0, mw_sum = 0, has_ua = false, has_mw = false, temp_max = null;
@@ -49,10 +62,15 @@ function read_cells() {
         else if (cf != null && cf > 0) { w = cf; kind = 'charge'; }
         if (cap != null && cap >= 0 && cap <= 100) push(samples, { cap, w, kind });
         let uv = int_of(path + '/voltage_now'), ua = int_of(path + '/current_now'), t = int_of(path + '/temp');
+        if (IS_ANDROID_HOST && ua != null) {
+            let bst = text(path + '/status');
+            if (bst == 'Discharging' && ua > 0) ua = -ua;
+            else if (bst == 'Charging' && ua < 0) ua = -ua;
+        }
         if (uv != null && uv > 0) { vsum += uv; vn++; }
         if (ua != null) { ua_sum += ua; has_ua = true; }
         if (ua != null && uv != null) { mw_sum += ua * uv / 1000000000.0; has_mw = true; }
-        if (t != null && (temp_max == null || t > temp_max)) temp_max = t;
+        if (t != null && t > -400 && t < 1200 && (temp_max == null || t > temp_max)) temp_max = t;
     }
     let pct = null;
     if (length(samples)) {
@@ -71,6 +89,7 @@ function read_cells() {
     }
     return { pct, ua: has_ua ? ua_sum : null, uv: vn > 0 ? vsum / vn : null, mw: has_mw ? mw_sum : null, temp: temp_max };
 }
+
 function power_state() {
     let online = false, status = null;
     for (let path in BATS) {
@@ -78,14 +97,13 @@ function power_state() {
         if (st == 'Charging') { status = 'Charging'; break; }
         if (status == null && st != null) status = st;
     }
-    // Paired charger status is a family profile input; aggregate E5 battery status stays authoritative.
     for (let name in PROFILE.status_supplies || []) {
         let value = text(PS + '/' + name + '/status');
         if (value != null) { status = value; break; }
     }
     for (let name in lsdir(PS) || []) {
         let path = PS + '/' + name, kind = text(path + '/type');
-        if (!match(kind || '', /^(USB|Mains)/) && !(name in ['xiaomi-mca-usb', 'usb', 'ac', 'bq256xx-charger'])) continue;
+        if (!match(kind || '', /^(USB|Mains|Wireless)/) && !(name in ['xiaomi-mca-usb', 'usb', 'wireless', 'ac', 'bq256xx-charger'])) continue;
         if (int_of(path + '/online') == 1) {
             online = true;
             if (status == null) status = text(path + '/status');
@@ -94,6 +112,7 @@ function power_state() {
     if (status in ['Charging', 'Full']) online = true;
     return { online, status };
 }
+
 function state(pct) {
     let p = power_state();
     if (!p.online) return 'D';
@@ -129,9 +148,8 @@ function append(path, line) {
 	return true;
 }
 
-/* one record: into memory and onto the store (the lines kept in /run go there first once it is mounted) */
 function store(t, pct, ma, mw, mv, st, temp) {
-	if (length(T) && t <= T[-1]) return;	/* the clock went back */
+	if (length(T) && t <= T[-1]) return;
 	add(t, pct, ma, mw, st);
 	let line = sprintf('%d,%d,%d,%d,%d,%s,%d\n', t, pct, ma, mw, mv, st, temp ?? 0);
 	if (mounted()) {
@@ -145,7 +163,6 @@ function store(t, pct, ma, mw, mv, st, temp) {
 	append(PENDING, line);
 }
 
-/* records older than 10 days: dropped once an hour, the file written anew */
 function trim_old(now) {
 	if (now - trimmed < 3600 || !length(T) || T[0] >= now - KEEP) return;
 	trimmed = now;
@@ -162,7 +179,6 @@ function trim_old(now) {
 	rename(FILE + '.tmp', FILE);
 }
 
-/* the start of a range: { t0, found }; found is false for "full" and "charge" when the records hold no such event (t0 is then their start) */
 function range_start(key, now) {
 	let n = length(T);
 	if (key == '24h') return { t0: now - 86400, found: true };
@@ -170,21 +186,17 @@ function range_start(key, now) {
 	if (!n) return { t0: now, found: false };
 	let i = n - 1;
 	if (key == 'charge') {
-		/* the start of the newest run of records with the charger plugged in */
 		while (i >= 0 && S[i] == 'D') i--;
 		if (i < 0) return { t0: T[0], found: false };
 		while (i > 0 && S[i - 1] != 'D') i--;
 		return { t0: T[i], found: true };
 	}
-	/* full: the last full record that later records left (a full run that lasts until now is passed over) */
 	let full = (k) => S[k] == 'F' && P[k] >= FULL_PCT;
 	while (i >= 0 && full(i)) i--;
 	while (i >= 0 && !full(i)) i--;
 	return i < 0 ? { t0: T[0], found: false } : { t0: T[i], found: true };
 }
 
-/* the records of [t0, now] in N steps: the charge, the power drawn from the battery (mW, the average of the minutes on battery) and the state
- * (C before F before P before D when a step holds several) of each step, null for a step without records; and the totals of the range */
 const RANK = { C: 4, F: 3, P: 2, D: 1 };
 function series(t0, now, points) {
 	let span = now - t0, step = span > points * STEP ? span / points : STEP, n = span > 0 ? int((span + step - 1) / step) : 0;
@@ -205,7 +217,6 @@ function series(t0, now, points) {
 			onbat += STEP; energy += -MW[i];
 		}
 		if (first == null) first = P[i];
-		/* gaps (the device was off) count neither way */
 		if (prev != null && t - T[prev] <= 3 * STEP) {
 			let d = P[i] - P[prev];
 			if (d < 0) used -= d; else charged += d;
@@ -213,14 +224,12 @@ function series(t0, now, points) {
 		prev = i;
 	}
 	for (let k = 0; k < n; k++) if (cnt[k]) mw[k] = int(sum[k] / cnt[k]);
-	energy = int(energy / 60);	/* mW minutes -> mWh */
+	energy = int(energy / 60);
 	return { t0, t1: now, step, pct, mw, st,
 		stats: { pct_start: first, pct_now: prev != null ? P[prev] : null, used, charged, on_battery_s: onbat, energy_mwh: energy,
 			avg_mw: onbat ? int(energy * 3600 / onbat) : null, per_hour: onbat >= 600 ? used * 3600.0 / onbat : null } };
 }
 
-/* Live sysfs readings are independent of the one-minute history bucket. No AT,
- * charger write or UI request can change the fuel gauge or charge policy. */
 function snapshot() {
 	present();
 	let c = read_cells();
@@ -230,8 +239,6 @@ function snapshot() {
 		st: state(c.pct), online: power_state().online, temp: c.temp };
 }
 
-/* Estimate only from a recent, continuous discharge. Charging, an off-device
- * gap, a rising/stuck gauge and insufficient history produce no estimate. */
 function estimate(now) {
 	let n = length(T), live = snapshot();
 	if (!n || live.online || live.pct == null || S[-1] != 'D' || now - T[-1] > 3 * STEP) return null;
@@ -252,7 +259,6 @@ function history(key, points) {
 	return s;
 }
 
-/* every 10 s: one reading into the minute's sums; a new minute writes the last one */
 function tick() {
 	let now = time(), minute = now - now % STEP;
 	if (acc && acc.t != minute) {

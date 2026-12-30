@@ -124,7 +124,8 @@ return baseclass.extend({mount:function(root) {
 
  function disable() {
   const locked=busy || !writable || !state || !state.supported;
-  flowItem.toggle.disabled=locked;
+  const flowUnsupported=state && state.flow_offload_supported===false;
+  flowItem.toggle.disabled=locked || flowUnsupported;
   irqItem.toggle.disabled=locked || !accelMode;
   bigcoreItem.toggle.disabled=locked || !accelMode;
   refresh.disabled=busy;
@@ -136,11 +137,12 @@ return baseclass.extend({mount:function(root) {
  function paint(value) {
   if(!value || !value.ok || typeof value.supported!=='boolean') throw Error('invalid accel reply');
   state=value;
-  const flowOn=typeof value.flow_offload==='boolean'?value.flow_offload:!!value.enabled;
+  const flowSupported=value.flow_offload_supported!==false;
+  const flowOn=flowSupported && (typeof value.flow_offload==='boolean'?value.flow_offload:!!value.enabled);
   const irqOn=!!value.irq_rps;
   const bigOn=!!value.mihomo_bigcore;
-  const flowActive=!!value.flow_active;
-  const flowPaused=!!value.flow_paused_for_mihomo;
+  const flowActive=flowSupported && !!value.flow_active;
+  const flowPaused=flowSupported && !!value.flow_paused_for_mihomo;
   const mihomoOn=!!value.mihomo_active;
   const metaOn=!!value.meta_present;
 
@@ -158,6 +160,8 @@ return baseclass.extend({mount:function(root) {
    badge.textContent=t('转发加速运行中');
   } else if(accelMode && (irqOn || bigOn)) {
    badge.textContent=t('多核调优已启用');
+  } else if(!flowSupported) {
+   badge.textContent=t('高通 IPA 硬件通道');
   } else {
    badge.textContent=t('未开启');
   }
@@ -165,17 +169,17 @@ return baseclass.extend({mount:function(root) {
   const devs=Array.isArray(value.flow_devices) && value.flow_devices.length ? value.flow_devices.join(' · ') : 'rmnet_data0 · rmnet_data1 · wlan0';
   devicesNote.textContent='加速接口：'+devs+(accelMode?'（前两项可随时与代理同开提速）':' '+t('（降级模式：仅显示基础软件流量卸载）'));
 
-  // Mihomo avoidance banner (placed directly above flow offload item)
-  if(flowPaused) {
+  // Mihomo avoidance banner (only shown when nft flowtable is supported)
+  if(flowSupported && flowPaused) {
    banner.hidden=false;
    banner.style.borderColor='#d99b26';
    banner.style.background='rgba(217,155,38,0.14)';
    banner.textContent=t('检测到 mihomo 进程 / Meta TUN 接口：上方「中断分流」与「超大核绑定」正常加速代理；仅下方 bixi_accel 软件流量卸载自动暂停以防绕过代理（代理退出后自动恢复）。');
-  } else if(mihomoOn || metaOn) {
+  } else if(flowSupported && (mihomoOn || metaOn)) {
    banner.hidden=false;
    banner.style.borderColor='var(--hairline,var(--border,#888))';
    banner.style.background='rgba(127,127,127,0.08)';
-   banner.textContent=t('当前代理运行中：上方「Oryon 中断分流」与「mihomo 超大核绑定」可正常开启为代理加速；仅下方「软件流量卸载」开启后会自动避让代理。');
+   banner.textContent=t('当前代理运行中：上方「中断与 RPS 分流」与「mihomo 超大核绑定」可正常开启为代理加速；仅下方「软件流量卸载」开启后会自动避让代理。');
   } else {
    banner.hidden=true;
    banner.textContent='';
@@ -183,14 +187,14 @@ return baseclass.extend({mount:function(root) {
 
   // IRQ/RPS detail
   const masks=value.irq_masks || {};
-  let irqText='ath12k→CPU4 ('+(masks.ath12k||'0x10')+') · IPA/GSI/MHI→CPU5 ('+(masks.ipa||'0x20')+') · 6核 RPS ('+(masks.rps||'0x3f')+') · 多队列 wlan0 XPS ('+(masks.xps_wlan||'0x10')+')';
+  let irqText='多核 RPS 接收分流 ('+(masks.rps||'0x3f')+') · 热点队列 XPS 发送亲和 ('+(masks.xps_wlan||'0x10')+')';
   if(value.irq_rps_status && typeof value.irq_rps_status==='object') {
    const st=value.irq_rps_status;
    const rpsDevs=Array.isArray(st.rps_devices)?st.rps_devices.length:0;
-   irqText+=' ｜ 实测: ath12k '+(st.ath12k_applied??0)+'/'+(st.ath12k_irqs??0)+' · IPA '+(st.ipa_applied??0)+'/'+(st.ipa_irqs??0)+' · RPS '+rpsDevs+' 接口 · XPS '+(st.xps_queues??0)+' 队列';
+   irqText+=' ｜ 实测: RPS '+rpsDevs+' 接口 · XPS '+(st.xps_queues??0)+' 队列';
    if(Array.isArray(st.errors) && st.errors.length) irqText+=' · 告警: '+st.errors.join('; ');
   }
-  irqText+=irqOn?'。关闭后将于下次重启恢复系统默认调度。':'。当前未启用；关闭后将于下次重启恢复系统默认调度。';
+  irqText+=irqOn?'。已启用；关闭后将于下次重启恢复系统默认调度。':'。当前未启用；开启后将自动为蜂窝与热点接口分配多核软中断。';
   irqItem.detail.textContent=irqText;
 
   // mihomo bigcore detail
@@ -198,14 +202,18 @@ return baseclass.extend({mount:function(root) {
   if(value.mihomo_pids!=null || value.mihomo_affinity_applied!=null) {
    bigText+=' · 已绑定 '+(value.mihomo_affinity_applied??0)+'/'+(value.mihomo_pids??0)+' PID (CPU6/7)';
   }
-  bigText+='。关闭后将在重启 mihomo 或设备后恢复默认核心调度。';
+  bigText+='。后台巡检会自动捕获重启后的 mihomo 进程并绑定至超大核。';
   bigcoreItem.detail.textContent=bigText;
 
   // flow offload detail
-  const flowStateText=flowPaused?t('已因代理避让暂停'):(flowActive?t('运行中'):(flowOn?t('已开启'):t('已关闭')));
-  let flowText='当前运行态：'+flowStateText+'（仅加速物理网卡，永不旁路 Meta TUN）。';
-  if(value.flow_error) flowText+=' 错误：'+String(value.flow_error);
-  flowItem.detail.textContent=flowText;
+  if(!flowSupported) {
+   flowItem.detail.textContent='当前 Android GKI 内核未启用 nftables flowtable 模块，蜂窝与 Wi-Fi 转发默认由高通 IPA / eBPF 硬件通道自动加速，无需软件流卸载。';
+  } else {
+   const flowStateText=flowPaused?t('已因代理避让暂停'):(flowActive?t('运行中'):(flowOn?t('已开启'):t('已关闭')));
+   let flowText='当前运行态：'+flowStateText+'（仅加速物理网卡，永不旁路 Meta TUN）。';
+   if(value.flow_error) flowText+=' 错误：'+String(value.flow_error);
+   flowItem.detail.textContent=flowText;
+  }
 
   current.textContent=!value.supported?t('当前系统不提供流量卸载设置'):badge.textContent;
   disable();

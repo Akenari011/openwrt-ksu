@@ -1,18 +1,26 @@
 #!/bin/sh
-# Lightweight PID 1 supervisor for containerized OpenWrt 25.12 on MIX Flip 2.
-# Bypasses bare-metal preinit/procd coldplug so ubusd, rpcd, uhttpd, and
-# bixi/mu300 daemons start in <1s without CAP_NET_ADMIN or CAP_SYS_ADMIN.
+# Lightweight PID 1 supervisor for containerized OpenWrt 25.12 on Android (KernelSU/SukiSU).
+# Bypasses bare-metal preinit/procd coldplug so ubusd, rpcd, uhttpd, crond, and
+# bixi/mu300 daemons start in <1s without touching host /dev/log, /proc/kmsg or global mounts.
 set -u
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root
+export TZ=CST-8
 
-mkdir -p /tmp /var/run/ubus /var/lock /var/state \
+mkdir -p /tmp /tmp/sysinfo /var/run/ubus /var/lock /var/state \
+    /etc/crontabs \
     /tmp/unisoc-modem /tmp/unisoc-modem/sim1 \
     /run/mu300-registration /run/unisoc-modem-equipment \
-    /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/unisoc-modem/forward
+    /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/mu300/battery /etc/unisoc-modem/forward
 chmod 1777 /tmp
 chown ubus:ubus /var/run/ubus 2>/dev/null || true
+printf 'CST-8\n' > /tmp/TZ
+[ -f /etc/TZ ] || printf 'CST-8\n' > /etc/TZ
+if [ -r /proc/device-tree/model ]; then
+    tr -d '\000' < /proc/device-tree/model > /tmp/sysinfo/model 2>/dev/null || true
+fi
+[ -s /tmp/sysinfo/model ] || printf 'Xiaomi MIX Flip 2\n' > /tmp/sysinfo/model
 rm -f /var/run/ubus/ubus.sock /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 ln -sf /run/bixi-hotspot/dnsmasq.leases /tmp/dhcp.leases
 
@@ -23,7 +31,9 @@ cleanup() {
     for p in $PIDS; do
         kill "$p" 2>/dev/null || true
     done
-    killall -TERM uhttpd rpcd ubusd ucode 2>/dev/null || true
+    if [ "${BIXI_OWRT_ANDROID_HOST:-0}" != "1" ]; then
+        killall -TERM uhttpd rpcd ubusd ucode crond 2>/dev/null || true
+    fi
     exit 0
 }
 trap cleanup TERM INT HUP
@@ -53,8 +63,11 @@ if [ ! -S /var/run/ubus/ubus.sock ]; then
     exit 1
 fi
 
-# 2. Start rpcd (LuCI RPC + ucode plugins).
+# 2. Start rpcd (LuCI RPC + ucode plugins) and lightweight crond for Scheduled Tasks.
 supervise rpcd /sbin/rpcd -s /var/run/ubus/ubus.sock -t 30
+if [ -x /usr/sbin/crond ]; then
+    supervise crond /usr/sbin/crond -f -c /etc/crontabs -l 7
+fi
 sleep 0.3
 
 # 3. Start bixi-modemd (QMI/dmail/hotspot ubus bridge).
@@ -68,31 +81,48 @@ if [ -x /usr/libexec/unisoc-modem/battery-history ]; then
         supervise battery-history /usr/bin/env UNISOC_BATTERY_BOARD=bixi /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history || true
 fi
 if [ -x /usr/libexec/unisoc-modem/traffic ]; then
-    supervise traffic /usr/bin/env MU300_TRAFFIC_DEVICES='["rmnet_data0","rmnet_data1"]' /usr/bin/ucode -g 1000 /usr/libexec/unisoc-modem/traffic
+    supervise traffic /usr/bin/env MU300_TRAFFIC_DEVICES='["rmnet_data0","rmnet_data1","rmnet_data2","rmnet_data3"]' /usr/bin/ucode -g 1000 /usr/libexec/unisoc-modem/traffic
 fi
 if [ -x /usr/libexec/unisoc-modem/sms-forward ]; then
     supervise sms-forward /usr/libexec/unisoc-modem/sms-forward run
 fi
 
-# 5. Run uhttpd in foreground on 127.0.0.1:80 (never bind 0.0.0.0 or [::]).
-# Optional controlled hotspot LAN binding when BIXI_OWRT_LISTEN_LAN=1 and 10.42.0.1 is present.
-UHTTPD_LISTEN="-p 127.0.0.1:80"
-if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
-    has_lan_ip=0
+# 5. Run uhttpd in foreground on 127.0.0.1:<port> plus verified hotspot LAN IP when enabled.
+has_local_ipv4() {
+    want="$1"
     if command -v ip >/dev/null 2>&1; then
-        if ip -4 -o addr show 2>/dev/null | grep -qE '^[0-9]+:[[:space:]]+(wlan|ap|uap)[^[:space:]]*[[:space:]]+inet 10\.42\.0\.1/'; then
-            has_lan_ip=1
-        fi
-    elif [ -r /proc/net/fib_trie ]; then
-        if awk '/^Local:/{in_local=1; next} /^[A-Za-z]/{in_local=0} in_local && /\|-- 10\.42\.0\.1[[:space:]]*$/{hit=1; next} hit && /\/32 host LOCAL/{found=1; exit 0} {hit=0} END{exit(found?0:1)}' /proc/net/fib_trie 2>/dev/null; then
-            has_lan_ip=1
-        fi
+        ip -4 -o addr show 2>/dev/null | grep -Fq " inet ${want}/" && return 0
     fi
-    if [ "$has_lan_ip" = "1" ]; then
-        UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:80"
+    if [ -r /proc/net/fib_trie ]; then
+        awk -v target="$want" '
+            /^Local:/ { in_local=1; next }
+            /^[A-Za-z]/ { in_local=0 }
+            in_local && index($0, "|-- " target) > 0 { hit=1; next }
+            hit && /\/32 host LOCAL/ { found=1; exit 0 }
+            { hit=0 }
+            END { exit(found ? 0 : 1) }
+        ' /proc/net/fib_trie 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+OWRT_PORT="${BIXI_OWRT_PORT:-80}"
+UHTTPD_LISTEN="-p 127.0.0.1:${OWRT_PORT}"
+if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] && [ -n "${BIXI_OWRT_LAN_IP:-}" ]; then
+    case "${BIXI_OWRT_LAN_IP}" in
+        10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*)
+            if has_local_ipv4 "${BIXI_OWRT_LAN_IP}"; then
+                UHTTPD_LISTEN="$UHTTPD_LISTEN -p ${BIXI_OWRT_LAN_IP}:${OWRT_PORT}"
+            fi
+            ;;
+    esac
+elif [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
+    if has_local_ipv4 "10.42.0.1"; then
+        UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:${OWRT_PORT}"
     fi
 fi
+
 # shellcheck disable=SC2086
 exec /usr/sbin/uhttpd -f -h /www -r bixi-openwrt -x /cgi-bin -u /ubus \
-    -t 60 -T 30 -k 20 -A 1 -n 3 -N 100 \
+    -t 60 -T 30 -k 20 -A 1 -n 16 -N 100 \
     $UHTTPD_LISTEN

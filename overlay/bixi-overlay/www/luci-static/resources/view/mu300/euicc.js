@@ -157,7 +157,7 @@ Object.assign(words,{
 function t(s){var lang=M.uiLanguage();return lang==='zh'?s:(words[s]||[s,s])[lang==='tr'?1:0];}
 function el(tag,text,cls){var n=document.createElement(tag);if(text!=null)n.textContent=t(text);if(cls)n.className=cls;return n;}
 function button(text,click,cls){var b=el('button',text,'mud-btn '+(cls||''));b.type='button';b.onclick=click;return b;}
-var errorText={no_sim:'未插卡',not_euicc:'当前卡不是 eUICC，或无法选择其管理应用',apdu_select:'当前卡不是 eUICC，或无法选择其管理应用',modem_unavailable:'模组暂不可用',modem_busy:'模组正忙，请稍后重试',at_rejected:'模组拒绝了 APDU 请求，请核对接口设置',at_timeout:'AT 请求超时，请重新读取确认卡片状态',card_changed:'卡槽已改变，请重新读取',operation_busy:'已有 eUICC 操作正在执行',operation_interrupted:'操作中断，请重新读取卡片确认结果，不要直接重复下载或删除',operation_timeout:'操作超时，请重新读取卡片确认结果',profile_enabled:'请先停用此配置再删除',profile_missing:'配置已不存在，请重新读取',lpac_missing:'系统未安装 lpac，请更新完整固件',activation_invalid:'激活码格式无效'};
+var errorText={no_sim:'未插卡',not_euicc:'当前卡不是 eUICC，或无法选择其管理应用',apdu_select:'当前卡不是 eUICC，或无法选择其管理应用',modem_unavailable:'模组暂不可用',modem_busy:'模组正忙，请稍后重试',at_rejected:'模组拒绝了 APDU 请求，请核对接口设置',at_timeout:'AT 请求超时，请重新读取确认卡片状态',card_changed:'卡槽已改变，请重新读取',operation_busy:'已有 eUICC 操作正在执行',operation_interrupted:'操作中断，请重新读取卡片确认结果，不要直接重复下载或删除',operation_timeout:'操作超时，请重新读取卡片确认结果',profile_enabled:'请先停用此配置再删除',profile_missing:'配置已不存在，请重新读取',lpac_missing:'Android 原厂系统下由 qcrild 独占 eUICC 通道，请通过系统「移动网络 → eSIM」管理',activation_invalid:'激活码格式无效'};
 Object.assign(errorText,{server_ca:'eSIM 信任证书缺失或损坏，请更新完整固件',server_tls:'服务器证书校验失败，请核对设备时间和 CA 证书',server_timeout:'运营商服务器连接超时',server_unavailable:'无法连接运营商服务器，请检查设备网络',request_changed:'任务参数已改变，请重新读取卡片',cancelled:'操作已取消，请重新读取卡片确认状态',readback_failed:'操作已提交，但回读未确认，请重新读取卡片，不要重复执行',apdu_channel:'此模组暂未提供可用的逻辑通道',apdu_reply:'eUICC 返回的数据不完整，请重新读取',qrtr_service_unavailable:'QRTR 基带 UIM 服务暂不可用，请稍后重试',channel_open_failed:'无法打开 eUICC 逻辑通道，请检查 SIM 卡或稍后重试',lpac_exec_failed:'eUICC 工具执行失败，请检查系统日志或更新 bixi-lpac'});
 var CSS=`
 .mud.mud-euicc{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;max-width:1200px;margin:0 auto}.mud-euicc .eu-heading h2{margin:0;padding:0;border:0}.mud-euicc .eu-heading p{margin:8px 0 0;max-width:64ch;font-size:.78rem;color:var(--text-muted,var(--text-light,#888))}
@@ -196,7 +196,11 @@ return view.extend({
  load:function(){return M.callSimGet().catch(function(){return {};});},
  render:function(sim){
   var self=this;M.injectCss();M.localizeMenu();self.sim=sim;self.data=null;self.busy=false;self.disposed=false;self.profileQuery="";self.profileFilter="";self.profilePage=0;self.profilePageSize=10;
-  self.root=el('div',null,'mud mud-euicc');var heading=el('div',null,'eu-heading');heading.append(el('h2','eSIM 管理'),el('p','管理插在设备卡槽中的实体 eUICC。普通 SIM 卡不能通过此页面变成 eSIM。','mud-note'));self.root.append(el('style',CSS),heading);
+  self.root=el('div',null,'mud mud-euicc');var heading=el('div',null,'eu-heading');heading.append(el('h2','eSIM 管理'),el('p','管理插在设备卡槽中的实体 eUICC。普通 SIM 卡不能通过此页面变成 eSIM。','mud-note'));
+  var hostTip=el('section',null,'mud-card eu-panel');
+  hostTip.style.borderLeft='3px solid var(--brand,var(--primary,#2f7bf6))';
+  hostTip.append(el('p','Android 宿主机提示：原厂系统的 qcrild 服务默认独占基带 eUICC 硬件通道。如需管理手机内置 eSIM，请直接在系统「设置 → 移动网络 → eSIM」中操作；外置可插拔实体 eUICC 卡（如 9eSIM / ESTK.me）可使用 Android 端 OpenEUICC / MiniLPA 应用管理。','mud-note'));
+  self.root.append(el('style',CSS),heading,hostTip);
   var top=el('section',null,'mud-card eu-panel eu-top'),fields=el('div',null,'eu-top-fields'),label=el('label');label.append(el('span','管理卡槽','eu-field-label'));self.slot=el('select',null,'eu-slot');
   ['0','1'].forEach(function(slot){if(sim.slots===1&&slot==='1')return;var o=el('option',(M.slotName?M.slotName(slot,sim):'SIM '+(Number(slot)+1))+' · IMEI'+(Number(slot)+1));o.value=slot;self.slot.append(o);});
   self.slot.value=(M.selectedSlot?M.selectedSlot():M.simSlot())||'0';if(self.slot.selectedIndex<0)self.slot.selectedIndex=0;label.append(self.slot);fields.append(label);

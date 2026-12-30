@@ -93,7 +93,7 @@ return view.extend({
 </style>
 <section class="mud-card">
  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-  <div><h3 style="margin:0">无线热点状态</h3><div class="bw-muted" style="margin-top:4px">MIX Flip 2 · Wi-Fi 7 SoftAP（与系统热点底层一致）</div></div>
+  <div><h3 style="margin:0">无线热点状态</h3><div class="bw-muted" style="margin-top:4px">Android SoftAP · 与系统个人热点底层配置及状态实时同步</div></div>
   <div style="display:flex;gap:10px;align-items:center"><span id="bw-state-badge" class="bw-badge off">已关闭</span><button class="mud-btn" id="bw-qr" type="button">扫码连 Wi-Fi</button><button class="mud-btn" id="bw-refresh" type="button">刷新</button></div>
  </div>
  <div class="bw-stat-grid">
@@ -121,7 +121,7 @@ return view.extend({
   <div>
    <div class="bw-field"><label for="bw-band">频段</label><select id="bw-band"><option value="bg">2.4 GHz（穿墙兼容）</option><option value="a">5 GHz（高速稳定）</option><option value="6ghz">6 GHz（Wi-Fi 6E/7 · 需 WPA3）</option></select></div>
    <div class="bw-field"><label for="bw-std">Wi-Fi 代际标准</label><select id="bw-std"><option value="5">Wi-Fi 5 (802.11ac)</option><option value="6">Wi-Fi 6 (802.11ax)</option><option value="7">Wi-Fi 7 (802.11be)</option></select></div>
-   <div class="bw-field"><label for="bw-sec">加密方式</label><select id="bw-sec"><option value="wpa2">WPA2-PSK</option><option value="wpa3">WPA3-SAE（Wi-Fi 7 推荐）</option><option value="open">开放网络（无密码）</option></select></div>
+   <div class="bw-field"><label for="bw-sec">加密方式</label><select id="bw-sec"><option value="wpa2">WPA2-PSK</option><option value="wpa2-wpa3">WPA2 / WPA3 混合</option><option value="wpa3">WPA3-SAE（Wi-Fi 7 推荐）</option><option value="open">开放网络（无密码）</option></select></div>
    <div class="bw-field"><label for="bw-country">国家 / 地区码</label><select id="bw-country"><option value="">保持当前 / 驱动默认</option><option value="CN">CN（中国）</option><option value="JP">JP（日本）</option><option value="US">US（美国）</option><option value="HK">HK（中国香港）</option><option value="TW">TW（中国台湾）</option><option value="SG">SG（新加坡）</option><option value="GB">GB（英国）</option><option value="DE">DE（德国）</option><option value="KR">KR（韩国）</option><option value="AU">AU（澳大利亚）</option></select></div>
    <div class="bw-field"><label for="bw-txpower">发射功率预设</label><select id="bw-txpower"><option value="auto">自动（驱动自适应）</option><option value="10">低（10 dBm · 省电小范围）</option><option value="17">中（17 dBm · 均衡）</option><option value="23">高（23 dBm · 穿墙覆盖）</option></select></div>
   </div>
@@ -154,7 +154,7 @@ return view.extend({
 		var q = function(id) { return root.querySelector('#bw-' + id); };
 		var busy = false, clientsBusy = false, lastTxPreset = 'auto';
 		var bandNames = { bg: '2.4 GHz', a: '5 GHz', '6ghz': '6 GHz' };
-		var secNames = { wpa2: 'WPA2-PSK', wpa3: 'WPA3-SAE', open: '开放网络' };
+		var secNames = { wpa2: 'WPA2-PSK', 'wpa2-wpa3': 'WPA2/WPA3 混合', wpa3: 'WPA3-SAE', open: '开放网络' };
 
 		function setText(id, text) { q(id).textContent = text == null || text === '' ? '--' : String(text); }
 
@@ -166,7 +166,8 @@ return view.extend({
 			setText('s-ssid', c.ssid || '--');
 			var bLabel = bandNames[c.band] || c.band || '--';
 			setText('s-chan', (c.channel != null ? ('信道 ' + c.channel + ' · ') : '') + (c.width || '--') + ' · ' + bLabel + (c.standard ? ' · Wi-Fi ' + c.standard : ''));
-			setText('s-txpower', c.txpower != null ? (c.txpower + ' dBm') : '--');
+			var txVal = c.txpower;
+			setText('s-txpower', (txVal == null || txVal === '' || txVal === 'auto') ? '自动' : (isFinite(Number(txVal)) ? (txVal + ' dBm') : String(txVal)));
 			setText('s-clients', c.clients_count != null ? (c.clients_count + ' 台') : '--');
 			setText('s-freq', (c.freq ? (c.freq + ' MHz') : '--') + ' · ' + (c.country || '默认地区'));
 			setText('s-proto', ('Wi-Fi ' + (c.standard || '?')) + ' · ' + (secNames[c.security] || c.security || '--') + (c.hidden ? ' · 隐藏 SSID' : ''));
@@ -187,12 +188,12 @@ return view.extend({
 			if (c.ssid) q('ssid').value = c.ssid;
 			q('band').value = (c.band === 'bg' || c.band === '6ghz') ? c.band : 'a';
 			q('std').value = (c.standard === '5' || c.standard === '6') ? c.standard : '7';
-			q('sec').value = (c.security === 'wpa3' || c.security === 'open') ? c.security : 'wpa2';
+			q('sec').value = (c.security === 'wpa3' || c.security === 'wpa2-wpa3' || c.security === 'open') ? c.security : 'wpa2';
 			q('hidden').checked = !!c.hidden;
 			ensureOption(q('country'), c.country || '', (c.country || '') + '（当前）');
 			q('country').value = c.country || '';
 			var tx = c.txpower;
-			if (tx == null || tx === 'auto') {
+			if (tx == null || tx === '' || tx === 'auto') {
 				q('txpower').value = 'auto';
 			} else if (Number(tx) === 10 || Number(tx) === 17 || Number(tx) === 23) {
 				q('txpower').value = String(Number(tx));
@@ -371,13 +372,30 @@ return view.extend({
 					tip.className = 'bw-muted';
 					bodyEl.appendChild(tip);
 				} else {
+					var qrPayload = r.qr_text || r.payload || '';
 					var note = document.createElement('p');
 					note.className = 'bw-muted';
-					note.textContent = '宿主机未安装 qrencode，暂不能直接渲染 PNG；以下为标准 Wi-Fi 二维码文本：';
+					note.textContent = '标准 Wi-Fi 连接码（包含热点密码，请勿公开分享）：';
 					var pre = document.createElement('div');
 					pre.className = 'bw-qr-text';
-					pre.textContent = r.qr_text || '';
-					bodyEl.append(note, pre);
+					pre.textContent = qrPayload;
+					var copyBtn = document.createElement('button');
+					copyBtn.type = 'button';
+					copyBtn.className = 'mud-btn';
+					copyBtn.style.marginTop = '10px';
+					copyBtn.textContent = '复制连接串';
+					copyBtn.onclick = function() {
+						if (navigator.clipboard && navigator.clipboard.writeText) {
+							navigator.clipboard.writeText(qrPayload).then(function() {
+								M.toast('已复制 Wi-Fi 连接串', { type: 'success' });
+							}).catch(function() {
+								M.toast('请手动长按上方文本复制', { type: 'info' });
+							});
+						} else {
+							M.toast('请手动长按上方文本复制', { type: 'info' });
+						}
+					};
+					bodyEl.append(note, pre, copyBtn);
 				}
 			}).catch(function(e) {
 				bodyEl.textContent = '二维码请求失败：' + e.message;

@@ -1,12 +1,12 @@
 #!/usr/bin/ucode
-// bixi APN adapter backed by host bixi-owrt-bridge (/etc/dmail/apn.toml + org.dmail.Data1.Reconnect).
+// Native Android TelephonyProvider APN adapter backed by host bixi-owrtd bridge (`content` CLI + telephony.db).
 import * as fs from 'fs';
 
 const BRIDGE = getenv('BIXI_BRIDGE_CALL') || '/usr/libexec/bixi-bridge-call';
 const action = ARGV[0] || 'get';
 
 function call_bridge(payload, timeout_ms) {
-    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 15000) + " 2>/dev/null";
+    let cmd = BRIDGE + " '" + replace(sprintf('%J', payload), /'/g, "'\\''") + "' " + (timeout_ms || 20000) + " 2>/dev/null";
     let p = fs.popen(cmd, 'r');
     if (!p) return null;
     let out = p.read('all') || '';
@@ -20,7 +20,7 @@ if (action == 'needs-identity') {
 }
 
 if (action == 'get') {
-    let r = call_bridge({ action: 'apn_get' }, 12000);
+    let r = call_bridge({ action: 'apn_get' }, 15000);
     if (type(r) == 'object') {
         print(sprintf('%J\n', r));
     } else {
@@ -40,7 +40,18 @@ if (action in ['save', 'delete', 'apply', 'auto']) {
         print('{"ok":0,"error":"apn_invalid"}\n');
         exit(0);
     }
-    let r = call_bridge({ action: 'apn_set', op: action, payload }, 20000);
+    let op = action;
+    if (action == 'save') {
+        let id_str = '' + (payload.id || '');
+        op = match(id_str, /^android_[0-9]+$/) ? 'edit' : 'add';
+    } else if (action == 'apply') {
+        op = 'select';
+    }
+    let req = { action: 'apn_set', op };
+    for (let k in keys(payload)) {
+        if (k != 'action' && k != 'op') req[k] = payload[k];
+    }
+    let r = call_bridge(req, 25000);
     if (type(r) == 'object') {
         print(sprintf('%J\n', r));
     } else {

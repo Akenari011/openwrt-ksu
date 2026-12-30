@@ -1,0 +1,19 @@
+{
+  "bixi-system": {
+    "description": "Grant read-only access to OpenWrt container system info, network interface dump, and container logs",
+    "read": {
+      "ubus": {
+        "system": [
+          "info",
+          "board"
+        ],
+        "network.interface": [
+          "dump"
+        ],
+        "log": [
+          "read"
+        ]
+      }
+    }
+  }
+}

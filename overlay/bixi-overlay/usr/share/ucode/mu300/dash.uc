@@ -1,4 +1,4 @@
-// Native dashboard snapshot adapted for Xiaomi MIX Flip 2 (SM8750 / bixi) container.
+// Native dashboard snapshot adapted for Xiaomi MIX Flip 2 (SM8750 / bixi) & Qualcomm Android container.
 // No AT access, shell commands, configuration writes or private credentials.
 // Require the match to cover the input: newer ucode may treat ^/$ as line anchors.
 function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : null; }
@@ -15,6 +15,8 @@ import * as apn from '/usr/libexec/unisoc-modem/apn.uc';
 
 const ROOT = getenv('MU300_DASH_SYSROOT') || '';
 const CONFIG = getenv('MU300_DASH_CONFIG') || '/etc/config';
+const IS_ANDROID_HOST = getenv('BIXI_OWRT_ANDROID_HOST') == '1';
+
 function rd(path) { return trim(fs.readfile(ROOT + path) || ''); }
 function obj(path) { try { return json(rd(path)); } catch(e) { return null; } }
 function num(v) { return v != null && whole(''+v, /^-?[0-9]+(\.[0-9]+)?$/) ? +v : null; }
@@ -22,17 +24,15 @@ function text(v) { return v == null || v === '' ? null : replace(''+v,/[\r\n]/g,
 function device(v) { return type(v)=='string' && v!='.' && v!='..' && whole(v,/^[A-Za-z0-9_.:-]{1,15}$/) ? v : null; }
 function exists(p) { return fs.stat(ROOT+p)!=null; }
 function executable(p) { return fs.access(ROOT+p,'x')==true; }
+
 export function sim_state(slot) {
     if(!(slot in ['0','1']))return 'unknown';
     let row=obj('/run/mu300-registration/sim'+slot+'.json');
-    // The modem daemon records absence only after the SIM was known to be powered.
-    // An empty ICCID or CFUN=0 alone is never proof of removal.
     if(type(row)!='object' || row.slot!==int(slot) || !exists('/run/mu300-registration/sim-power'+slot) ||
        !(row.state in ['ready','locked','absent']))return 'unknown';
     return row.state;
 };
-// Equipment identity is independent of SIM presence and the selected view.
-// HTTP reads use RAM files; only this bounded background worker uses the AT owner.
+
 let equipment_job=null;
 function equipment(atd,slots) {
     let dir='/run/unisoc-modem-equipment', boot_id=rd('/proc/sys/kernel/random/boot_id');
@@ -47,13 +47,26 @@ function equipment(atd,slots) {
     }
     return values;
 };
+
 function call(bus,o,m) { return bus?.call(o,m,{}) || {}; }
+
+function iface_up(dev) {
+    let p='/sys/class/net/'+dev+'/';
+    let fl=rd(p+'flags');
+    if(fl) {
+        let v=int(fl);
+        if(v!=null) return (v & 1)!=0 ? 1 : 0;
+    }
+    return rd(p+'operstate')=='up'?1:0;
+}
+
 function net(dev) {
     dev=device(dev);
     if(!dev || !exists('/sys/class/net/'+dev))return null;
     let p='/sys/class/net/'+dev+'/';
-    return {rx:num(rd(p+'statistics/rx_bytes')),tx:num(rd(p+'statistics/tx_bytes')),up:rd(p+'operstate')=='up'?1:0};
+    return {rx:num(rd(p+'statistics/rx_bytes')),tx:num(rd(p+'statistics/tx_bytes')),up:iface_up(dev)};
 };
+
 function address(rows,dev,global6) {
     for(let a in rows || []) if(a.dev==dev && a.address) {
         let s=replace(a.address,/\/.*/,'');
@@ -61,18 +74,20 @@ function address(rows,dev,global6) {
     }
     return null;
 };
+
 function resolv_dns() {
     let dns=[];
     for(let line in split(rd('/etc/resolv.conf'),'\n')) {
         let m=match(line,/^[ \t]*nameserver[ \t]+([0-9a-fA-F:.]+)/);
-        if(m && m[1]!='127.0.0.1' && m[1]!='127.0.0.53' && m[1]!=':::1' && index(dns,m[1])<0)push(dns,m[1]);
+        if(m && m[1]!='127.0.0.1' && m[1]!='127.0.0.53' && m[1]!='::1' && index(dns,m[1])<0)push(dns,m[1]);
     }
     return dns;
 };
+
 function board() {
-    // Match live DT first (xiaomi,bixi before generic f50 fallback).
     let compat=replace(rd('/proc/device-tree/compatible'),/\x00/g,' ');
-    if(match(compat,/(^| )xiaomi,bixi( |$)/) ||
+    if(IS_ANDROID_HOST ||
+       match(compat,/(^| )xiaomi,bixi( |$)/) ||
        exists('/sys/class/power_supply/bq27z561-0') ||
        exists('/sys/class/power_supply/xiaomi-mca-usb'))return 'bixi';
     if(exists('/proc/device-tree/charger_policy_service'))return 'u30air';
@@ -80,10 +95,44 @@ function board() {
     if(exists('/proc/device-tree'))return 'f50';
     return rd('/run/mu300/device');
 };
+
+function normalize_android_ua(ua, st) {
+    if(!IS_ANDROID_HOST || ua==null) return ua;
+    if(st=='Discharging' && ua>0) return -ua;
+    if(st=='Charging' && ua<0) return -ua;
+    return ua;
+}
+
+function detect_external_usb(base) {
+    let usb=null;
+    for(let name in ['xiaomi-mca-usb','usb','wireless','ac',...(fs.lsdir(ROOT+base) || [])]) {
+        let p=base+'/'+name, kind=rd(p+'/type');
+        if(name in ['xiaomi-mca-usb','usb','wireless','ac','bq256xx-charger'] || match(kind,/^(USB|Mains|Wireless)/)) {
+            let on=num(rd(p+'/online'));
+            if(on==1)usb=1; else if(on==0 && usb==null)usb=0;
+        }
+    }
+    return usb;
+}
+
 function bixi_power() {
     const base='/sys/class/power_supply';
+    let usb=detect_external_usb(base);
+    // On Android host kernels, /sys/class/power_supply/battery already aggregates dual cells accurately.
+    if(IS_ANDROID_HOST && exists(base+'/battery') && rd(base+'/battery/present')!='0') {
+        let bp=base+'/battery';
+        let raw=rd(bp+'/capacity'), cap=whole(raw,/^[0-9]+$/)?+raw:null;
+        let volts=num(rd(bp+'/voltage_now'));
+        let st=text(rd(bp+'/status'));
+        let ua=normalize_android_ua(num(rd(bp+'/current_now')), st);
+        if(cap!=null && cap>=0 && cap<=100) {
+            return {present:1,capacity:cap,status:st,
+                volt:volts!=null && volts>0?+sprintf('%.2f',volts/1000000.0):null,
+                ua,usb};
+        }
+    }
     const cells=[{name:'bq27z561-0',nom:3900},{name:'bq27z561-1',nom:1265}];
-    let wsum=0, wtot=0, vsum=0, vn=0, ua_sum=0, has_ua=false, status=null, usb=null, found=0;
+    let wsum=0, wtot=0, vsum=0, vn=0, ua_sum=0, has_ua=false, status=null, found=0;
     for(let cell in cells) {
         let p=base+'/'+cell.name;
         if(!exists(p) || rd(p+'/present')=='0')continue;
@@ -95,21 +144,10 @@ function bixi_power() {
         }
         let v=num(rd(p+'/voltage_now'));
         if(v!=null && v>0) { vsum+=v; vn++; }
-        let ua=num(rd(p+'/current_now'));
-        if(ua!=null) { ua_sum+=ua; has_ua=true; }
         let st=text(rd(p+'/status'));
         if(st=='Charging' || (status==null && st))status=st;
-    }
-    for(let name in ['xiaomi-mca-usb','usb','ac',...(fs.lsdir(ROOT+base) || [])]) {
-        let p=base+'/'+name, kind=rd(p+'/type');
-        if(name=='xiaomi-mca-usb' || name in ['usb','ac','bq256xx-charger'] || match(kind,/^(USB|Mains)/)) {
-            let on=num(rd(p+'/online'));
-            if(on==1)usb=1; else if(on==0 && usb==null)usb=0;
-            if(!status) {
-                let st=text(rd(p+'/status'));
-                if(st=='Charging' || st=='Full')status=st;
-            }
-        }
+        let ua=normalize_android_ua(num(rd(p+'/current_now')), st);
+        if(ua!=null) { ua_sum+=ua; has_ua=true; }
     }
     if(!found)return null;
     let avg_v=vn>0?vsum/vn:null;
@@ -117,6 +155,7 @@ function bixi_power() {
         volt:avg_v!=null?+sprintf('%.2f',avg_v/1000000.0):null,
         ua:has_ua?ua_sum:null,usb};
 };
+
 export function power() {
     const base='/sys/class/power_supply';
     let model=board();
@@ -124,7 +163,7 @@ export function power() {
         let bp=bixi_power();
         if(bp)return bp;
     }
-    let battery=null, usb=null;
+    let battery=null, usb=detect_external_usb(base);
     let names=['battery','sc27xx-fgu',...(fs.lsdir(ROOT+base) || [])], seen={};
     for(let name in names) {
         if(seen[name])continue; seen[name]=true;
@@ -135,32 +174,29 @@ export function power() {
             let raw=rd(p+'/capacity'), cap=whole(raw,/^[0-9]+$/)?+raw:null;
             if(cap!=null && cap>=0 && cap<=100)battery=p;
         }
-        if(name in ['usb','ac','bq256xx-charger','xiaomi-mca-usb'] || match(kind,/^(USB|Mains)/)) {
-            let on=num(rd(p+'/online'));
-            if(on==1)usb=1; else if(on==0 && usb==null)usb=0;
-        }
     }
     let volts=battery?num(rd(battery+'/voltage_now')):null;
+    let pst=battery?text(rd(battery+'/status')):null;
+    let pua=battery?normalize_android_ua(num(rd(battery+'/current_now')), pst):null;
     return {present:battery?1:0,capacity:battery?num(rd(battery+'/capacity')):null,
-        status:battery?text(rd(battery+'/status')):null,
+        status:pst,
         volt:volts!=null && volts>0?+sprintf('%.2f',volts/1000000.0):null,
-        ua:battery?num(rd(battery+'/current_now')):null,usb};
+        ua:pua,usb};
 };
+
 export function boot() {
     return {default:'linux', temporary:false, can_set_default:false};
 };
+
 function clients(dev,bus,leases) {
     if(!device(dev) || !exists('/sys/class/net/'+dev))return {rows:[],count:0};
     let dump=nl.request(nl.const.NL80211_CMD_GET_STATION,nl.const.NLM_F_DUMP,{dev}), rows=[], seen={};
-    // Drivers without station metrics still expose association through hostapd.
-    // Both are sources in this single collector, never an alternate backend.
     for(let s in dump || []) {
         let mac=lc(s.mac || '');
         if(!whole(mac,/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) || seen[mac])continue;
         seen[mac]=true;
         let i=s.sta_info || {}, lease=leases[mac] || {};
         let rate=(r)=>(r?.bitrate32 ?? r?.bitrate)!=null?sprintf('%g Mbit/s',(r.bitrate32 ?? r.bitrate)/10.0):null;
-        // ath12k AP mode leaves rx signal=0 when monitor ring is off, but populates TX ack_signal.
         let sig=(i.signal!=null && i.signal<0)?i.signal
             :(i.signal_avg!=null && i.signal_avg<0 && i.signal_avg>-95)?i.signal_avg
             :(i.ack_signal!=null && i.ack_signal<0)?i.ack_signal
@@ -181,6 +217,7 @@ function clients(dev,bus,leases) {
     }
     return {rows,count:dump==null && !length(rows)?null:length(rows)};
 };
+
 export function conntrack() {
     let raw=rd('/proc/sys/net/netfilter/nf_conntrack_count');
     let scalar=whole(raw,/^[0-9]+$/)?+raw:null;
@@ -203,10 +240,11 @@ function thermal_bucket(kind, labels) {
     let k=lc(kind);
     if(match(k,/^(cpuss|cpu[-_0-9])/))return 'cpu';
     if(match(k,/^(mdmss|modem)/))return 'modem';
-    if(match(k,/^(quiet-therm|xo-therm|skin-therm|board)/))return 'board';
+    if(match(k,/^(quiet-therm|xo-therm|skin-therm|board|shell_back)/))return 'board';
     if(match(k,/^(soc|aoss|nspss|gpuss)/))return 'soc';
     return null;
 };
+
 function bixi_wifi_status(cfg_dev) {
     let hs=obj('/run/bixi-hotspot/status.json');
     let hsc=obj('/tmp/unisoc-modem/hotspot.json');
@@ -215,8 +253,8 @@ function bixi_wifi_status(cfg_dev) {
         return {
             available:true,enabled:false,pending:false,section:'bixi-hotspot',radio:null,
             error:null,up:false,ssid:null,channel:null,band:null,
-            width:null,country:null,enc:'none',hidden:0,
-            device:device(cfg_dev),hostapd_active:false
+            width:null,country:null,enc:'open',hidden:0,ip:null,
+            device:null,hostapd_active:false
         };
     }
     hs=type(hs)=='object'?hs:{};
@@ -232,11 +270,21 @@ function bixi_wifi_status(cfg_dev) {
     return {
         available:true,enabled:active,pending:false,section:'bixi-hotspot',radio:std,
         error:null,up:active,ssid:text(hs.ssid ?? hsc.ssid),channel:ch,band:b,
-        width:std || text(hsc.width),country:country,enc:text(hs.security ?? hsc.security) || 'none',
+        width:text(hs.width ?? hsc.width) || std,
+        country:country,enc:text(hs.security ?? hsc.security) || 'open',
         hidden:(hs.hidden ?? hsc.hidden)?1:0,
-        device:device(hs.iface ?? hsc.iface ?? cfg_dev),hostapd_active:active
+        ip:text(hs.ip ?? hsc.ip),
+        device:active?device(hs.iface ?? hsc.iface ?? cfg_dev):null,hostapd_active:active
     };
 };
+
+function find_usb_net_dev(cfg_usb) {
+    for(let cand in [cfg_usb, 'rndis0', 'ncm0', 'usb0']) {
+        let d=device(cand);
+        if(d && exists('/sys/class/net/'+d)) return d;
+    }
+    return device(cfg_usb) || 'usb0';
+}
 
 export function info(slot) {
     const c=cursor(CONFIG), bus=connect(null,2), now=time();
@@ -246,13 +294,16 @@ export function info(slot) {
     let wan6=whole(iface6,/^[A-Za-z0-9_]{1,32}$/)?call(bus,'network.interface.'+iface6,'status'):{};
     let sim0_dev=device(cfg('sim0_device','rmnet_data0')) || 'rmnet_data0';
     let sim1_dev=device(cfg('sim1_device','rmnet_data1')) || 'rmnet_data1';
-    let mobile=device(wan.l3_device || wan.device || cfg('data_device','rmnet_data0'));
-    let lan=device(cfg('lan_device','wlan0')), usb=device(cfg('usb_device','usb0'));
+    let bixi_wan=obj('/tmp/unisoc-modem/wan.json') || {};
+    let mobile=device(bixi_wan.iface || wan.l3_device || wan.device || cfg('data_device','rmnet_data0'));
+    let lan_cfg=device(cfg('lan_device','wlan0'));
+    let usb=find_usb_net_dev(cfg('usb_device','usb0'));
     let rows4=rt.request(rt.const.RTM_GETADDR,rt.const.NLM_F_DUMP,{family:rt.const.AF_INET});
     let rows6=rt.request(rt.const.RTM_GETADDR,rt.const.NLM_F_DUMP,{family:rt.const.AF_INET6});
     let bixi_wifi=bixi_wifi_status(cfg('wifi_device','wlan0'));
     let wifi=bixi_wifi || hotspot.status(c,call(bus,'network.wireless','status'),cfg('wifi_iface',null),cfg('wifi_device','wlan0'));
-    let wd=device(wifi.device || cfg('wifi_device','wlan0'));
+    let wd=bixi_wifi?(bixi_wifi.hostapd_active?device(bixi_wifi.device):null):device(wifi.device || cfg('wifi_device','wlan0'));
+    let lan=wd || lan_cfg;
     let lease_file=exists('/run/bixi-hotspot/dnsmasq.leases')?'/run/bixi-hotspot/dnsmasq.leases':'/tmp/dhcp.leases';
     let leases=[], bymac={};
     for(let line in split(rd(lease_file),'\n')) {
@@ -261,7 +312,8 @@ export function info(slot) {
         let row={host:f[3]=='*'?null:text(f[3]),ip:text(f[2]),mac:text(f[1]),left:max(0,(num(f[0]) || 0)-now)};
         push(leases,row); bymac[lc(f[1])]=row;
     }
-    let stations=clients(wd,bus,bymac), hapd=bixi_wifi?{status:bixi_wifi.hostapd_active?'ENABLED':'DISABLED'}:(wd?call(bus,'hostapd.'+wd,'get_status'):{});
+    let stations=(bixi_wifi && !bixi_wifi.hostapd_active)?{rows:[],count:0}:clients(wd,bus,bymac);
+    let hapd=bixi_wifi?{status:bixi_wifi.hostapd_active?'ENABLED':'DISABLED'}:(wd?call(bus,'hostapd.'+wd,'get_status'):{});
     let cpu=split(split(rd('/proc/stat'),'\n')[0],/[ \t]+/), total=0;
     for(let i=1;i<=8;i++)total+=num(cpu[i]) || 0;
     let freqs=[];
@@ -280,9 +332,11 @@ export function info(slot) {
         'cpuss':'cpu','cpu':'cpu','mdmss':'modem','quiet-therm':'board'
     };
     for(let z in fs.glob(ROOT+'/sys/class/thermal/thermal_zone*') || []) {
-        let t=num(trim(fs.readfile(z+'/temp') || '')), kind=trim(fs.readfile(z+'/type') || '');
-        if(t==null)continue;
-        t=+sprintf('%.1f',t/1000.0);
+        let raw_t=num(trim(fs.readfile(z+'/temp') || '')), kind=trim(fs.readfile(z+'/type') || '');
+        if(raw_t==null)continue;
+        let t=raw_t>150 ? raw_t/1000.0 : raw_t;
+        if(t<=1.0 || t>125.0)continue;
+        t=+sprintf('%.1f',t);
         if(temps.hottest==null || t>temps.hottest)temps.hottest=t;
         let bucket=thermal_bucket(kind,labels);
         if(bucket) {
@@ -297,18 +351,26 @@ export function info(slot) {
     let private_fw=obj('/etc/unisoc-ota/current.json')?.version || rd('/etc/mu300/image-version');
     if(private_fw)fw=private_fw+' ('+fw+')';
     let data_slot=cfg('data_sim','0')=='1'?'1':'0';
-    let active_slot=rd('/run/mu300-data-sim-actual') || data_slot;
-    let mob_ip4=wan['ipv4-address']?.[0]?.address ?? address(rows4,mobile,false);
-    let mob_ip6=address(rows6,mobile,true);
+    let active_slot=(bixi_wan.active_slot==0 || bixi_wan.active_slot==1)
+        ? (''+int(bixi_wan.active_slot))
+        : (rd('/run/mu300-data-sim-actual') || data_slot);
+    let mob_ip4=wan['ipv4-address']?.[0]?.address ?? (mobile ? address(rows4,mobile,false) : null);
+    let mob_ip6=mobile ? address(rows6,mobile,true) : null;
     let mob_net=net(mobile);
-    let wan_up=(wan.up || mob_ip4 || (mob_net && mob_net.up))?1:0;
-    if(wan_up) {
+    let wan_up=0;
+    if(bixi_wan.data_enabled===false || bixi_wan.data_state=='disabled') {
+        wan_up=0;
+    } else if(bixi_wan.data_state=='connected' || bixi_wan.up===true) {
+        wan_up=1;
+    } else {
+        wan_up=(wan.up || mob_ip4 || (mob_net && mob_net.up))?1:0;
+    }
+    if(wan_up && !IS_ANDROID_HOST && bixi_wan.active_slot==null) {
         if(mobile==sim0_dev)active_slot='0';
         else if(mobile==sim1_dev)active_slot='1';
     }
     if(exists('/run/mu300/sim-active-unknown'))active_slot='';
     let traffic_slot=slot in ['0','1']?slot:active_slot in ['0','1']?active_slot:data_slot;
-    let bixi_wan=obj('/tmp/unisoc-modem/wan.json') || {};
     let selection=apn.status(c,obj('/run/unisoc-apn-sim'+data_slot+'.json') || {}), selected_apn=null;
     if(selection.ok && (slot==null || ''+selection.data_sim==slot) && selection.source in ['sim','auto','network','default'] &&
        type(selection.apn)=='string' && length(selection.apn)<=100 && !match(selection.apn,/[^A-Za-z0-9.-]/))
@@ -320,7 +382,7 @@ export function info(slot) {
     if(!length(dns) && type(bixi_wan.dns)=='array')
         for(let ip in bixi_wan.dns)if(type(ip)=='string' && ip!='' && index(dns,ip)<0)push(dns,ip);
     if(!length(dns))dns=resolv_dns();
-    let wan_uptime=wan.uptime ?? ((num(bixi_wan.since)>0 && now>=num(bixi_wan.since))?(now-num(bixi_wan.since)):null);
+    let wan_uptime=wan.uptime ?? ((wan_up && num(bixi_wan.since)>0 && now>=num(bixi_wan.since))?(now-num(bixi_wan.since)):null);
     let atd=false;
     for(let p in ['/run/mu300-at','/run/mu300-at4']) {
         let pid=rd(p+'/owner/pid');
@@ -333,20 +395,22 @@ export function info(slot) {
     let modem_alive=(atd || bridge_alive || (urc && now-urc.mtime<240))?1:0;
     let model_name=text(rd('/tmp/sysinfo/model') || replace(rd('/proc/device-tree/model'),/\x00/g,''));
     if(!model_name && board()=='bixi')model_name='Xiaomi MIX Flip 2 (bixi)';
+    let lan_ip=(bixi_wifi && bixi_wifi.hostapd_active && bixi_wifi.ip) ? bixi_wifi.ip : address(rows4,lan,false);
+    let data_paused=(bixi_wan.data_enabled===false || exists('/run/mu300-mobile-data-down'))?1:0;
     return {ts:now,uptime:int(rd('/proc/uptime')),host:text(c.get('system','@system[0]','hostname') || rd('/proc/sys/kernel/hostname')),
         model:model_name,fw,kernel,
         cpu:{n:length(filter(split(rd('/proc/cpuinfo'),'\n'),line=>!!match(line,/^processor[ \t]*:/))),total,idle:(num(cpu[4]) || 0)+(num(cpu[5]) || 0),freqs},
         mem:{total_kb:mem.MemTotal ?? null,avail_kb:mem.MemAvailable ?? null},storage,temps,power:power(),
         net:{mobile:mob_net,sipa_eth0:mob_net,rmnet_data0:net(sim0_dev),rmnet_data1:net(sim1_dev),brlan:net(lan),wlan0:net(wd),usb0:net(usb)},
         wan:{up:wan_up,uptime:wan_uptime,proto:text(wan.proto || (bridge_alive?'qmi':null)),device:mobile,apn:selected_apn,
-            ip4:mob_ip4,ip6:mob_ip6,dns:text(join(', ',dns))},
+            ip4:wan_up?mob_ip4:null,ip6:wan_up?mob_ip6:null,dns:text(join(', ',dns))},
         wifi:{available:wifi.available?1:0,enabled:wifi.enabled?1:0,pending:wifi.pending?1:0,section:text(wifi.section),radio:text(wifi.radio),
             error:text(wifi.error),up:wifi.up && hapd.status=='ENABLED' && exists('/sys/class/net/'+wd)?1:0,
             ssid:text(wifi.ssid),channel:text(wifi.channel),band:text(wifi.band),width:width_str,
-            country:text(wifi.country),enc:wifi.enc || 'none',hidden:wifi.hidden ?? null,hostapd:hapd.status=='ENABLED'?1:0,
+            country:text(wifi.country),enc:wifi.enc || 'open',hidden:wifi.hidden ?? null,hostapd:hapd.status=='ENABLED'?1:0,
             clients:stations.rows,clients_n:stations.count},
-        lan:{leases:length(leases),ip:address(rows4,lan,false),list:leases},
-        modem:{data_sim:active_slot in ['0','1']?int(active_slot):null,alive:modem_alive,atd:(atd || bridge_alive)?1:0,data_paused:exists('/run/mu300-mobile-data-down')?1:0,
+        lan:{leases:length(leases),ip:lan_ip,list:leases},
+        modem:{data_sim:active_slot in ['0','1']?int(active_slot):null,alive:modem_alive,atd:(atd || bridge_alive)?1:0,data_paused:data_paused,
             imeis:equipment(atd,cfg('sim_slots','2')),sims:map(['0','1'],n=>({slot:int(n),state:modem_alive?sim_state(n):'unknown'}))},
         boot:boot(),capabilities:{dualboot:executable('/opt/mu300/bin/mu300-next-boot')?1:0},
         conns:conntrack(),traffic:obj('/run/unisoc-modem-traffic/'+(traffic_slot=='1'?'sim1/':'')+'view.json')};
@@ -358,6 +422,7 @@ function owner(dir) {
     return whole(pid,/^[1-9][0-9]*$/) && exists('/proc/'+pid) &&
         !!match(join(' ',split(rd('/proc/'+pid+'/cmdline'),'\x00')),/unisoc-modem\/cell|mu300-modemd|bixi-modemd/);
 };
+
 export function status(slot,cells) {
     let c=cursor(CONFIG);
     if(!(slot in ['0','1']) || (slot=='1' && c.get('unisoc_modem','main','sim_slots')!='2'))return {error:'SIM 卡槽不可用'};

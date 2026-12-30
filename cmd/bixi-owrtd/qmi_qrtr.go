@@ -643,13 +643,18 @@ func queryQmiIMEIs() ([2]string, error) {
 	defer dms.close()
 
 	for slot := 0; slot < 2; slot++ {
-		_ = dmsBindSlot(dms, slot)
+		if err := dmsBindSlot(dms, slot); err != nil && slot == 1 {
+			continue
+		}
 		resp, err := dms.call(&qmiMessage{ID: dmsMsgGetDeviceIDs}, 3*time.Second)
 		if err != nil {
 			continue
 		}
 		if v, ok := resp.tlv(0x11); ok {
 			if imei := cleanAsciiDigits(v); imei != "" {
+				if slot == 1 && imei == imeis[0] {
+					continue
+				}
 				imeis[slot] = imei
 			}
 		}
@@ -800,6 +805,8 @@ func (p *qmiSelPrefs) nrModeDesc() string {
 			return "NSA Only"
 		case nasNrModeSAOnly:
 			return "SA Only"
+		case 3:
+			return "Disabled"
 		}
 	}
 	if !p.HasNRSA || !p.HasNRNSA {
@@ -1331,20 +1338,25 @@ func queryQmiSimIdent(slot int) qmiSimIdent {
 		uim.close()
 	}
 	if dms, err := openQmiClient(qmiServiceDMS, 1500*time.Millisecond); err == nil {
-		_ = dmsBindSlot(dms, slot)
-		if resp, err := dms.call(&qmiMessage{ID: dmsMsgGetMSISDN}, 2*time.Second); err == nil {
-			if v, ok := resp.tlv(0x01); ok {
-				s := strings.TrimSpace(strings.TrimRight(string(v), "\x00"))
-				if len(s) >= 5 && len(s) <= 20 {
-					valid := true
-					for i, ch := range s {
-						if !((ch >= '0' && ch <= '9') || (i == 0 && ch == '+')) {
-							valid = false
-							break
+		bindOK := true
+		if err := dmsBindSlot(dms, slot); err != nil && slot == 1 {
+			bindOK = false
+		}
+		if bindOK {
+			if resp, err := dms.call(&qmiMessage{ID: dmsMsgGetMSISDN}, 2*time.Second); err == nil {
+				if v, ok := resp.tlv(0x01); ok {
+					s := strings.TrimSpace(strings.TrimRight(string(v), "\x00"))
+					if len(s) >= 5 && len(s) <= 20 {
+						valid := true
+						for i, ch := range s {
+							if !((ch >= '0' && ch <= '9') || (i == 0 && ch == '+')) {
+								valid = false
+								break
+							}
 						}
-					}
-					if valid {
-						ident.MSISDN = s
+						if valid {
+							ident.MSISDN = s
+						}
 					}
 				}
 			}
@@ -1624,8 +1636,12 @@ func parseQmiServingSystem(resp *qmiMessage) qmiServingSnap {
 	if p, ok := resp.tlv(0x12); ok && len(p) >= 5 {
 		mcc := binary.LittleEndian.Uint16(p[0:2])
 		mnc := binary.LittleEndian.Uint16(p[2:4])
+		pcs3 := false
+		if pcs, ok2 := resp.tlv(0x22); ok2 && len(pcs) >= 3 && pcs[2] != 0 {
+			pcs3 = true
+		}
 		if mcc > 0 {
-			if mnc >= 100 {
+			if pcs3 || mnc >= 100 {
 				s.PLMN = fmt.Sprintf("%03d%03d", mcc, mnc)
 			} else {
 				s.PLMN = fmt.Sprintf("%03d%02d", mcc, mnc)
@@ -2023,7 +2039,9 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 	}
 
 	// 1. Active RF bands (0x0031)
-	for idx, b := range st.RfBands {
+	seenFirstNR := false
+	seenFirstLTE := false
+	for _, b := range st.RfBands {
 		rat, bandNum, bandLabel := qmiActiveBandInfo(b.BandEnum)
 		if rat == "" {
 			switch b.Radio {
@@ -2065,14 +2083,22 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 		if freqMHz > 0 {
 			c["freq_mhz"] = freqMHz
 		}
+		isFirstForRat := false
+		if rat == "NR" && !seenFirstNR {
+			seenFirstNR = true
+			isFirstForRat = true
+		} else if rat == "LTE" && !seenFirstLTE {
+			seenFirstLTE = true
+			isFirstForRat = true
+		}
 		if b.HasBW {
 			if mhz, ok := qmiDlBandwidthMHz(b.BWCode); ok {
 				c["bw_mhz"] = mhz
 			}
-		} else if idx == 0 && phyBwMHz != nil && (!st.Phy.HasRadio || (st.Phy.Radio == nasRadio5GNR && rat == "NR") || (st.Phy.Radio == nasRadioLTE && rat == "LTE")) {
+		} else if isFirstForRat && phyBwMHz != nil && (!st.Phy.HasRadio || (st.Phy.Radio == nasRadio5GNR && rat == "NR") || (st.Phy.Radio == nasRadioLTE && rat == "LTE")) {
 			c["bw_mhz"] = *phyBwMHz
 		}
-		if idx == 0 {
+		if isFirstForRat {
 			if rat == "NR" && primaryNrPCI != nil {
 				c["pci"] = *primaryNrPCI
 			} else if rat == "LTE" && primaryLtePCI != nil {
@@ -2082,63 +2108,84 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 		rows = append(rows, c)
 	}
 
-	// 2. LTE Cphy CA Info (0x00AC): enrich existing LTE rows or append activated SCells
-	for _, cell := range st.LteCaCells {
-		if !cell.Primary && cell.State != 2 {
-			continue
-		}
-		_, bandNum, bandLabel := qmiActiveBandInfo(cell.BandEnum)
-		ch := int(cell.Channel)
-		// Recover 32-bit EARFCN for bands > 65535 (e.g. B66/B71)
-		if bandNum > 0 {
-			b0, _ := lteEarfcnToBandFreq(ch)
-			if b0 != bandNum {
-				if b1, _ := lteEarfcnToBandFreq(ch + 0x10000); b1 == bandNum {
-					ch += 0x10000
-				}
-			}
-		}
-		_, freqMHz := lteEarfcnToBandFreq(ch)
-		var bwAny any
-		if mhz, ok := qmiDlBandwidthMHz(cell.BWCode); ok {
-			bwAny = mhz
-		}
-		var existing map[string]any
-		for _, r := range rows {
-			if r["rat"] == "LTE" && jsonInt(r["arfcn"], -1) == ch {
-				existing = r
+	// 2. LTE Cphy CA Info (0x00AC): only merge when LTE is actually active (prevents stale 0x00AC PCell
+	// from turning pure 5G SA into false 5G NSA).
+	lteServingActive := seenFirstLTE
+	if !lteServingActive && st.Serving.Valid {
+		for _, r := range st.Serving.Radios {
+			if r == nasRadioLTE {
+				lteServingActive = true
 				break
 			}
 		}
-		if existing != nil {
-			if existing["pci"] == nil {
-				existing["pci"] = int(cell.PCI)
+	}
+	if !lteServingActive && st.Arfcn.HasLteRRC && st.Arfcn.LteRRC == 3 {
+		lteServingActive = true
+	}
+	if !lteServingActive && !seenFirstNR && len(st.Arfcn.NrServing) == 0 {
+		lteServingActive = true
+	}
+	if lteServingActive {
+		for _, cell := range st.LteCaCells {
+			if !cell.Primary && cell.State != 2 {
+				continue
 			}
-			if existing["bw_mhz"] == nil && bwAny != nil {
-				existing["bw_mhz"] = bwAny
+			_, bandNum, bandLabel := qmiActiveBandInfo(cell.BandEnum)
+			ch := int(cell.Channel)
+			// Recover 32-bit EARFCN for bands > 65535 (e.g. B66/B71)
+			if bandNum > 0 {
+				b0, _ := lteEarfcnToBandFreq(ch)
+				if b0 != bandNum {
+					if b1, _ := lteEarfcnToBandFreq(ch + 0x10000); b1 == bandNum {
+						ch += 0x10000
+					}
+				}
 			}
-			if jsonInt(existing["band"], 0) == 0 && bandNum > 0 {
-				existing["band"] = bandNum
-				existing["band_name"] = bandLabel
+			_, freqMHz := lteEarfcnToBandFreq(ch)
+			var bwAny any
+			// Per QMI NAS 0x00AC IDL: 0..5 = 1.4..20 MHz, 6 = INVALID (do NOT map 6 -> NR 5 MHz).
+			if cell.BWCode <= 5 {
+				if mhz, ok := qmiDlBandwidthMHz(cell.BWCode); ok {
+					bwAny = mhz
+				}
 			}
-		} else {
-			c := map[string]any{
-				"rat":   "LTE",
-				"band":  bandNum,
-				"arfcn": ch,
-				"pci":   int(cell.PCI),
-				"state": "Activated",
+			var existing map[string]any
+			for _, r := range rows {
+				if r["rat"] == "LTE" && jsonInt(r["arfcn"], -1) == ch {
+					existing = r
+					break
+				}
 			}
-			if bandLabel != "" {
-				c["band_name"] = bandLabel
+			if existing != nil {
+				if existing["pci"] == nil {
+					existing["pci"] = int(cell.PCI)
+				}
+				if existing["bw_mhz"] == nil && bwAny != nil {
+					existing["bw_mhz"] = bwAny
+				}
+				if jsonInt(existing["band"], 0) == 0 && bandNum > 0 {
+					existing["band"] = bandNum
+					existing["band_name"] = bandLabel
+				}
+			} else {
+				c := map[string]any{
+					"rat":   "LTE",
+					"band":  bandNum,
+					"arfcn": ch,
+					"pci":   int(cell.PCI),
+					"state": "Activated",
+				}
+				if bandLabel != "" {
+					c["band_name"] = bandLabel
+				}
+				if bwAny != nil {
+					c["bw_mhz"] = bwAny
+				}
+				if freqMHz > 0 {
+					c["freq_mhz"] = freqMHz
+				}
+				rows = append(rows, c)
 			}
-			if bwAny != nil {
-				c["bw_mhz"] = bwAny
-			}
-			if freqMHz > 0 {
-				c["freq_mhz"] = freqMHz
-			}
-			rows = append(rows, c)
 		}
 	}
 
