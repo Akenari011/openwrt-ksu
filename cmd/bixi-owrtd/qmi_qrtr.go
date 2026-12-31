@@ -28,15 +28,15 @@ const (
 
 	qmiTLVResult = 0x02
 
-	qmiErrNone           = 0x0000
-	qmiErrMalformedMsg   = 0x0001
-	qmiErrNoEffect       = 0x001a
-	qmiErrInvalidArg     = 0x0030
-	qmiErrInfoUnavail    = 0x004a
-	qmiErrIncompatState  = 0x005a
-	qmiErrNotSupported   = 0x005e
-	qmiErrNoNetwork      = 0x000d
-	qmiErrDeviceNotRdy   = 0x0034
+	qmiErrNone          = 0x0000
+	qmiErrMalformedMsg  = 0x0001
+	qmiErrNoEffect      = 0x001a
+	qmiErrInvalidArg    = 0x0030
+	qmiErrInfoUnavail   = 0x004a
+	qmiErrIncompatState = 0x005a
+	qmiErrNotSupported  = 0x005e
+	qmiErrNoNetwork     = 0x000d
+	qmiErrDeviceNotRdy  = 0x0034
 
 	dmsMsgGetMSISDN        = 0x0024
 	dmsMsgGetDeviceIDs     = 0x0025
@@ -1556,22 +1556,22 @@ type qmiCellLocSnap struct {
 }
 
 type qmiSysInfoSnap struct {
-	HasNr5gAvail     bool
-	Nr5gAvail        uint8
-	HasDcnrRestrict  bool
-	DcnrRestrict     uint8
-	HasNrTAC         bool
-	NrTAC            uint32
-	HasNrCellID      bool
-	NrCellID         uint32
-	HasLteTAC        bool
-	LteTAC           uint32
-	HasLteCellID     bool
-	LteCellID        uint32
-	HasNrPCI         bool
-	NrPCI            uint16
-	HasNrARFCN       bool
-	NrARFCN          uint32
+	HasNr5gAvail    bool
+	Nr5gAvail       uint8
+	HasDcnrRestrict bool
+	DcnrRestrict    uint8
+	HasNrTAC        bool
+	NrTAC           uint32
+	HasNrCellID     bool
+	NrCellID        uint32
+	HasLteTAC       bool
+	LteTAC          uint32
+	HasLteCellID    bool
+	LteCellID       uint32
+	HasNrPCI        bool
+	NrPCI           uint16
+	HasNrARFCN      bool
+	NrARFCN         uint32
 }
 
 type qmiServingSnap struct {
@@ -1587,22 +1587,22 @@ type qmiServingSnap struct {
 }
 
 type qmiLiveStatus struct {
-	OK          bool
-	Serving     qmiServingSnap
-	SysInfo     qmiSysInfoSnap
-	Signal      qmiSignalSnap
-	CellLoc     qmiCellLocSnap
-	Phy         qmiPhyChannel
-	Arfcn       qmiArfcnList
-	RfBands     []qmiRfBandEntry
-	LteCaCells  []qmiLteCaCell
-	Carriers    []map[string]any
-	NrCACount   int
-	LteCACount  int
-	CASummary   string
-	TotalBwMHz  float64
-	NrRRCName   string
-	LteRRCName  string
+	OK         bool
+	Serving    qmiServingSnap
+	SysInfo    qmiSysInfoSnap
+	Signal     qmiSignalSnap
+	CellLoc    qmiCellLocSnap
+	Phy        qmiPhyChannel
+	Arfcn      qmiArfcnList
+	RfBands    []qmiRfBandEntry
+	LteCaCells []qmiLteCaCell
+	Carriers   []map[string]any
+	NrCACount  int
+	LteCACount int
+	CASummary  string
+	TotalBwMHz float64
+	NrRRCName  string
+	LteRRCName string
 }
 
 func qmiNrRrcName(v int32) string {
@@ -2470,4 +2470,3 @@ func queryQmiLiveStatus(slot int, force bool) *qmiLiveStatus {
 	qmiCacheMu.Unlock()
 	return st
 }
-

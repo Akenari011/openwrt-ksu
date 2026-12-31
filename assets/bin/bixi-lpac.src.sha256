@@ -1,0 +1,3 @@
+ae524d21c2dcdb1c37696ec90b2cde63f277a9be9f27d324f9ce7dc4ad6bcc83  third_party/bixi-euicc/bixi-lpac-qmi-qrtr.c
+da90a8b1d20c2f358edc9edfca4a25083083c2831b9ee6b7723ab11aef3afed5  third_party/bixi-euicc/lpac-stdio.patch
+29cf283f8b8b5c71e1bf59bb9f50e087b8466e83106fe4944dc2cf2c57130614  scripts/build_bixi_lpac.sh

@@ -43,7 +43,7 @@ validate_apply() {
         auto_apply)
             case "${2:-}" in on|off|1|0|true|false) return 0 ;; *) echo "auto_apply must be on/off" >&2; return 1 ;; esac ;;
         volte|vonr)
-            echo "原厂 HyperOS 请在系统 SIM 卡设置中开关 VoLTE/VoNR" >&2
+            echo "请在 Android 系统 SIM 卡设置中开关 VoLTE/VoNR" >&2
             return 1 ;;
         *)
             echo "unknown lock kind" >&2

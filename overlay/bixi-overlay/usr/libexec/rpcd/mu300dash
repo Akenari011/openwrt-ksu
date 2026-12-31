@@ -89,11 +89,11 @@ m_act() {
             case "$arg" in on) enabled=1;; off) enabled=0;; *) printf '{"ok":0,"error":"无效的射频控制参数"}\n'; return;; esac
             "$DASH/data-sim" start "radio-${MU300_SIM_SLOT:-0}-$enabled"
             ;;
-        modem-reset|reboot|poweroff)
+        modem-reset)
             setsid "$DASH/action" "$op" "$arg" >/dev/null 2>&1 &
             printf '{"ok":1,"started":1,"op":"%s"}\n' "$op$arg"
             ;;
-        data|wifi|os)
+        reboot|poweroff|data|wifi|os)
             "$DASH/action" "$op" "$arg" 2>/dev/null || true
             ;;
         *)
@@ -504,7 +504,7 @@ call)
             fi ;;
         cpu_voltage_save)
             if [ "${BIXI_OWRT_ANDROID_HOST:-0}" = "1" ]; then
-                printf '{"ok":0,"error":"当前高通 SM8750 平台不支持用户态电压调整"}\n'
+                printf '{"ok":0,"error":"当前高通 Android 平台不支持用户态电压调整"}\n'
             else
                 inp '@.payload' | "$DASH/cpu-voltage" save
             fi ;;

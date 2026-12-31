@@ -1135,17 +1135,17 @@ func (b *BridgeServer) runLpac(args []string, slotIdx int, aid string, timeout t
 	defer close(pumpDone)
 
 	var (
-		final        map[string]any
-		httpErr      *euiccError
-		errLines     []string
-		errBytes     int
-		outBytes     int64
-		eofCount     int
-		previewDecl  bool
-		metadata     = map[string]string{}
-		deadline     = time.Now().Add(timeout)
-		tick         = time.NewTicker(250 * time.Millisecond)
-		cancelCh     <-chan struct{}
+		final       map[string]any
+		httpErr     *euiccError
+		errLines    []string
+		errBytes    int
+		outBytes    int64
+		eofCount    int
+		previewDecl bool
+		metadata    = map[string]string{}
+		deadline    = time.Now().Add(timeout)
+		tick        = time.NewTicker(250 * time.Millisecond)
+		cancelCh    <-chan struct{}
 	)
 	defer tick.Stop()
 	if ctrl != nil {

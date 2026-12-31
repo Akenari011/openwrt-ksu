@@ -19,7 +19,8 @@ case "$action" in
             delete obj.ubus_rpc_session;
             print(sprintf("%J", { action: "cpu_cores_apply", payload: obj }));
         ' 2>/dev/null) || { echo '{"ok":0,"error":"cpu_cores_invalid"}'; exit 1; }
-        exec "$BRIDGE_CALL" "$req" 30000
+        printf '%s' "$req" | "$BRIDGE_CALL" - 30000
+        exit $?
         ;;
     *) exit 2 ;;
 esac

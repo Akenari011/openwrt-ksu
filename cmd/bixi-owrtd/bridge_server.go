@@ -10,18 +10,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-const maxBridgeRequestBytes = 16384
+const (
+	maxBridgeRequestBytes = 16384
+	maxBridgeConcurrency  = 32
+)
 
 type BridgeServer struct {
 	baseDir             string
 	sockPath            string
 	sockIno             uint64
+	closeMu             sync.Mutex
 	ln                  net.Listener
+	sem                 chan struct{}
 	allowSelfUIDForTest bool
 	onReload            func()
 }
@@ -30,6 +36,7 @@ func NewBridgeServer(baseDir string) *BridgeServer {
 	return &BridgeServer{
 		baseDir:  baseDir,
 		sockPath: filepath.Join(baseDir, "run", "bridge.sock"),
+		sem:      make(chan struct{}, maxBridgeConcurrency),
 	}
 }
 
@@ -58,10 +65,15 @@ func (b *BridgeServer) Start() error {
 		return fmt.Errorf("listen %s: %w", b.sockPath, err)
 	}
 	_ = os.Chmod(b.sockPath, 0o660)
+	b.closeMu.Lock()
 	if ino, ok := fileInode(b.sockPath); ok {
 		b.sockIno = ino
 	}
 	b.ln = ln
+	if b.sem == nil {
+		b.sem = make(chan struct{}, maxBridgeConcurrency)
+	}
+	b.closeMu.Unlock()
 
 	go func() {
 		for {
@@ -69,20 +81,36 @@ func (b *BridgeServer) Start() error {
 			if err != nil {
 				return
 			}
-			go b.serveConn(conn)
+			select {
+			case b.sem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-b.sem }()
+					b.serveConn(c)
+				}(conn)
+			default:
+				_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+				writeBridgeResp(conn, map[string]any{"ok": false, "error": "bridge busy"})
+				_ = conn.Close()
+			}
 		}
 	}()
 	return nil
 }
 
 func (b *BridgeServer) Close() {
-	if b.ln != nil {
-		_ = b.ln.Close()
-		b.ln = nil
+	b.closeMu.Lock()
+	ln := b.ln
+	b.ln = nil
+	sockIno := b.sockIno
+	b.sockIno = 0
+	b.closeMu.Unlock()
+
+	if ln != nil {
+		_ = ln.Close()
 	}
 	// Only remove the socket path if it still points to our own inode (prevents restart race)
-	if b.sockIno != 0 {
-		if ino, ok := fileInode(b.sockPath); ok && ino == b.sockIno {
+	if sockIno != 0 {
+		if ino, ok := fileInode(b.sockPath); ok && ino == sockIno {
 			_ = os.Remove(b.sockPath)
 		}
 	}
@@ -149,7 +177,9 @@ func (b *BridgeServer) serveConn(conn net.Conn) {
 		return
 	}
 	switch strings.TrimSpace(jsonStr(req["action"])) {
-	case "lock_set", "sms_send", "modem_reset", "data_reconnect", "hotspot_set", "hotspot_config_set", "apn_set":
+	case "lock_get", "lock_set", "sms_send", "modem_reset", "data_reconnect",
+		"hotspot_set", "hotspot_config_set", "apn_set", "cpu_apply", "accel_set",
+		"euicc_status", "euicc_scan", "sim_pin_unlock", "sim_pin_verify", "sim_pin_set", "sim_pin_change", "sim_pin_unblock":
 		_ = conn.SetDeadline(time.Now().Add(65 * time.Second))
 	}
 	resp := b.dispatch(req)

@@ -67,10 +67,12 @@ export function sample() {
 	const wan_dev = wan_json_dev();
 	let status;
 	if (!wan_dev && whole(iface, /^[A-Za-z0-9_]{1,32}$/)) {
+		let bus = null;
 		try {
-			const bus = connect(null, 1);
+			bus = connect(null, 1);
 			status = bus?.call('network.interface.' + iface, 'status', {});
 		} catch (e) {}
+		if (bus) bus.disconnect();
 	}
 	const cfg_dev = cfg.get('unisoc_modem', 'main', 'data_device');
 	const device = wan_dev ||

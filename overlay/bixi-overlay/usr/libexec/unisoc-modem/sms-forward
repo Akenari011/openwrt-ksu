@@ -1035,23 +1035,33 @@ start_test() {
     setsid "$0" test-run "$profile" locked </dev/null >/dev/null 2>&1 &
     printf '{"ok":1,"started":1}\n'
 }
+any_forward_enabled() {
+    grep -q '"enabled":[[:space:]]*true' "$BASE/config.json" "$BASE/config.sim0.json" "$BASE/config.sim1.json" 2>/dev/null
+}
 run_daemon() {
     ensure_base || exit 1
-    # procd owns the process. A second manual start exits without stealing work.
+    # procd / supervise owns the process. A second manual start sleeps briefly before exiting so
+    # lightweight supervisors do not spin on rapid respawns.
     exec 9> "$BASE/daemon.lock"
-    flock -n 9 || exit 0
+    flock -n 9 || { sleep 5; exit 0; }
     while :; do
-        exec 8> "$BASE/state.lock"
-        flock -x 8 || exit 1
-        if read_mode && select_profile shared && load_config; then
-            process_first_sim || :
-            load_state; read_result
-            ( STATE=$BASE/state.power; load_state; process_power ) || :
-            process_second_sim || :
+        _poll="${MU300_FORWARD_POLL:-}"
+        if any_forward_enabled; then
+            exec 8> "$BASE/state.lock"
+            flock -x 8 || exit 1
+            if read_mode && select_profile shared && load_config; then
+                process_first_sim || :
+                load_state; read_result
+                ( STATE=$BASE/state.power; load_state; process_power ) || :
+                process_second_sim || :
+            fi
+            flock -u 8
+            [ -n "$_poll" ] || _poll=5
+        else
+            [ -n "$_poll" ] || _poll=30
         fi
-        flock -u 8
-        # Idle sleep must not retain the singleton lock after procd stops us.
-        sleep "${MU300_FORWARD_POLL:-5}" 8>&- 9>&-
+        # Idle sleep must not retain the singleton lock after procd/supervise stops us.
+        sleep "$_poll" 8>&- 9>&-
     done
 }
 process_call_event() {

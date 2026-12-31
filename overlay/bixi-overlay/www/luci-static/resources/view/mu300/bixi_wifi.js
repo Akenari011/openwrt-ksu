@@ -50,6 +50,23 @@ function utf8ByteLength(s) {
 	return unescape(encodeURIComponent(String(s || ''))).length;
 }
 
+function isValidPrivateIPv4(ip) {
+	if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return false;
+	var parts = ip.split('.');
+	var nums = [];
+	for (var i = 0; i < 4; i++) {
+		if (parts[i].length > 1 && parts[i].charAt(0) === '0') return false;
+		var n = Number(parts[i]);
+		if (!isFinite(n) || n < 0 || n > 255) return false;
+		nums.push(n);
+	}
+	if (nums[3] === 0 || nums[3] === 255) return false;
+	if (nums[0] === 10) return true;
+	if (nums[0] === 172 && nums[1] >= 16 && nums[1] <= 31) return true;
+	if (nums[0] === 192 && nums[1] === 168) return true;
+	return false;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -377,8 +394,8 @@ return view.extend({
 		function submitFixedIp(rawVal) {
 			var val = String(rawVal == null ? '' : rawVal).trim();
 			var saveBtn = q('fixed-save'), inp = q('fixed-ip');
-			if (val !== '' && !/^(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})$/.test(val)) {
-				M.toast('请输入合法私网 IPv4（如 192.168.43.1 或 10.42.0.1），或留空关闭', { type: 'error' });
+			if (val !== '' && !isValidPrivateIPv4(val)) {
+				M.toast('请输入合法私网 IPv4（如 192.168.43.1 或 10.42.0.1，不可为 .0/.255），或留空关闭', { type: 'error' });
 				return;
 			}
 			if (saveBtn) saveBtn.disabled = true;
@@ -388,10 +405,13 @@ return view.extend({
 					if (inp) inp.value = r.fixed_lan_ip || '';
 					paintStatus(Object.assign({}, lastCfg, r));
 					var msg = r.fixed_lan_ip
-						? ('固定热点 IP 已设为 ' + r.fixed_lan_ip + (r.fixed_ip_conflict ? ('（注意：' + r.fixed_ip_conflict + '）') : (r.active ? '，1 秒内已生效' : '，下次开启热点自动生效')))
+						? ('固定热点 IP 已设为 ' + r.fixed_lan_ip + (r.fixed_ip_conflict ? ('（注意：' + r.fixed_ip_conflict + '）') : (r.active ? '，已保存并将在 1 秒内生效' : '，下次开启热点自动生效')))
 						: '已关闭固定热点 IP（仅使用系统动态网关）';
 					M.toast(msg, { type: r.fixed_ip_conflict ? 'warn' : 'success' });
 					q('msg').textContent = msg;
+					setTimeout(function() {
+						if (!self._disposed) callGet().then(paintStatus).catch(function() {});
+					}, 1200);
 				} else {
 					var err = (r && r.error) || '固定 IP 保存失败';
 					M.toast(err, { type: 'error' });

@@ -296,48 +296,83 @@ function build_mu300_payloads(slot, snap) {
     return { sig: sig_obj, cell: cell_obj, sim_state: snap.sim_state || 'unknown' };
 }
 
-function query_bridge(req_obj, done) {
-    let finished = false;
-    let peer = null, reader = null, timer = null, buf = '';
+let active_reqs = {};
+let next_req_id = 1;
+let deferred_timers = {};
+let ubus_obj = null;
+let ubus_retry_timer = null;
+let sig_term = null;
+let sig_int = null;
+let boot_timer0 = null;
+let boot_timer1 = null;
+let init_periodic_timer = null;
 
+function schedule_once(ms, fn) {
+    let tid = 't' + (next_req_id++);
+    let t = uloop.timer(ms, () => {
+        delete deferred_timers[tid];
+        fn();
+    });
+    if (t) deferred_timers[tid] = t;
+    return t;
+}
+
+function query_bridge(req_obj, done) {
+    let rid = 'r' + (next_req_id++);
+    let st = {
+        finished: false,
+        peer: null,
+        reader: null,
+        timer: null,
+        buf: ''
+    };
+    active_reqs[rid] = st;
+
+    // CRITICAL: Never call reader.delete() synchronously inside the uloop.handle() callback stack
+    // (OpenWrt ucode lib/uloop.c frees uc_uloop_handle_t while uc_uloop_handle_cb is still unwinding,
+    // causing a heap UAF SIGSEGV). Always defer handle deletion, socket close & done() to the next tick!
     function finish(err, data) {
-        if (finished) return;
-        finished = true;
-        if (timer) { timer.cancel(); timer = null; }
-        if (reader) { reader.delete(); reader = null; }
-        if (peer) { peer.close(); peer = null; }
-        done(err, data);
+        if (st.finished) return;
+        st.finished = true;
+        schedule_once(0, () => {
+            if (st.timer) { st.timer.cancel(); st.timer = null; }
+            if (st.reader) { st.reader.delete(); st.reader = null; }
+            if (st.peer) { st.peer.close(); st.peer = null; }
+            delete active_reqs[rid];
+            done(err, data);
+        });
     }
 
-    peer = socket.connect({ path: BRIDGE_SOCK }, null, null, 200);
-    if (!peer) return finish('bridge socket unavailable');
+    st.peer = socket.connect({ path: BRIDGE_SOCK }, null, null, 200);
+    if (!st.peer) return finish('bridge socket unavailable');
 
     let wire = sprintf('%J\n', req_obj);
-    if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire))
+    if (st.peer.send(wire, socket.MSG_NOSIGNAL) != length(wire))
         return finish('bridge send failed');
 
-    timer = uloop.timer(BRIDGE_TIMEOUT_MS, () => finish('bridge request timed out'));
-    reader = uloop.handle(peer, () => {
-        let chunk = peer.recv(16384, socket.MSG_DONTWAIT);
+    st.timer = uloop.timer(BRIDGE_TIMEOUT_MS, () => finish('bridge request timed out'));
+    st.reader = uloop.handle(st.peer, () => {
+        if (st.finished || !st.peer) return;
+        let chunk = st.peer.recv(16384, socket.MSG_DONTWAIT);
         if (chunk == null || !length(chunk)) {
-            if (length(buf)) {
+            if (length(st.buf)) {
                 try {
-                    let parsed = json(trim(buf));
+                    let parsed = json(trim(st.buf));
                     return finish(null, parsed);
                 } catch (e) {}
             }
             return finish('bridge closed connection');
         }
-        buf += chunk;
-        if (length(buf) > MAX_RESP_BYTES) return finish('bridge response too large');
-        let nl = index(buf, '\n');
+        st.buf += chunk;
+        if (length(st.buf) > MAX_RESP_BYTES) return finish('bridge response too large');
+        let nl = index(st.buf, '\n');
         if (nl < 0) return;
-        let line = substr(buf, 0, nl);
+        let line = substr(st.buf, 0, nl);
         let parsed;
         try { parsed = json(line); } catch (e) { return finish('invalid JSON from bridge'); }
         finish(null, parsed);
     }, uloop.ULOOP_READ);
-    if (!reader) return finish('uloop handle failed');
+    if (!st.reader) return finish('uloop handle failed');
 }
 
 function read_prev_wan() {
@@ -374,7 +409,7 @@ let fail_streak = { '0': 0, '1': 0 };
 
 function run_collect(slot, mode, on_done) {
     if (in_flight[slot]) {
-        if (on_done) on_done({ busy: 1, error: 'busy' });
+        if (on_done) schedule_once(0, () => on_done({ busy: 1, error: 'busy' }));
         return false;
     }
     in_flight[slot] = true;
@@ -436,13 +471,14 @@ function valid_slot(s) {
 }
 
 function ubus_setup() {
+    ubus_retry_timer = null;
     bus = ubus.connect(UBUS_SOCK);
     if (!bus || type(bus.publish) != 'function') {
         bus = null;
-        uloop.timer(2000, ubus_setup);
+        ubus_retry_timer = uloop.timer(2000, ubus_setup);
         return;
     }
-    let obj = bus.publish('mu300.modem', {
+    ubus_obj = bus.publish('mu300.modem', {
         status: {
             call: (req) => req.reply(status_reply())
         },
@@ -452,6 +488,7 @@ function ubus_setup() {
                 msg ??= req.args;
                 let slot = '' + (msg?.slot ?? '');
                 if (!valid_slot(slot)) return req.reply({ error: 'invalid SIM slot' });
+                if (in_flight[slot]) return req.reply({ busy: 1, error: 'busy' });
                 req.defer();
                 run_collect(slot, 'fast', (result) => req.reply(result));
             }
@@ -469,9 +506,9 @@ function ubus_setup() {
             }
         }
     });
-    if (!obj) {
+    if (!ubus_obj) {
         log('could not publish ubus object mu300.modem');
-        uloop.timer(2000, ubus_setup);
+        ubus_retry_timer = uloop.timer(2000, ubus_setup);
     }
 }
 
@@ -481,17 +518,21 @@ function stop() {
     stopping = true;
     uloop.end();
 }
-uloop.signal('SIGTERM', stop);
-uloop.signal('SIGINT', stop);
+sig_term = uloop.signal('SIGTERM', stop);
+sig_int = uloop.signal('SIGINT', stop);
 mkdir_p(MODEM_DIR);
 mkdir_p(REG_DIR);
 ubus_setup();
 
 // Seed initial snapshots once at startup without high-frequency polling timers.
-uloop.timer(400, () => {
+boot_timer0 = uloop.timer(400, () => {
+    boot_timer0 = null;
     run_collect('0', 'full', null);
     if (sim_slots_cfg() >= 2) {
-        uloop.timer(250, () => run_collect('1', 'full', null));
+        boot_timer1 = uloop.timer(250, () => {
+            boot_timer1 = null;
+            run_collect('1', 'full', null);
+        });
     }
 });
 
@@ -503,27 +544,29 @@ function sms_pool_base() {
     return '/etc/mu300/sms';
 }
 
-function sms_forward_enabled() {
-    let raw = fs.readfile('/etc/unisoc-modem/forward/config.json');
+function forward_profile_enabled(path) {
+    let raw = fs.readfile(path);
     if (!raw) return false;
     try {
         let cfg = json(raw);
-        if (!cfg || cfg.enabled !== true) return false;
-        let targets = cfg.targets || cfg.channels || [];
-        if (type(targets) == 'array' && length(targets) > 0) {
-            for (let t in targets) {
-                if (type(t) == 'object' && t.enabled !== false) return true;
-            }
-            return false;
-        }
-        return true;
+        if (type(cfg) != 'object') return false;
+        return cfg.enabled === true || cfg.enabled === 1 || cfg.enabled === '1';
     } catch (e) {
         return false;
     }
 }
 
+function sms_forward_slot_enabled(slot) {
+    const base = '/etc/unisoc-modem/forward';
+    let mode = trim(fs.readfile(base + '/mode') || 'shared');
+    if (mode == 'per_sim') {
+        return forward_profile_enabled(base + '/config.sim' + slot + '.json');
+    }
+    return forward_profile_enabled(base + '/config.json');
+}
+
 // Incrementally mirror incoming Android SMS into mu300 pools ONLY when sms-forward is enabled
-// (saves standby CPU & SQLite wakeups when SMS forwarding is unused; LuCI SMS tab reads Android DB directly).
+// for that slot (saves standby CPU & SQLite wakeups when SMS forwarding is unused; LuCI SMS tab reads Android DB directly).
 function sync_sms_slot(slot) {
     let key = '' + slot;
     if (sms_jobs[key] || stopping) return;
@@ -561,19 +604,21 @@ function refresh_wan_snapshot() {
 
 function trigger_periodic() {
     if (stopping) return;
-    if (sms_forward_enabled()) {
-        sync_sms_slot(0);
-        if (sim_slots_cfg() >= 2) sync_sms_slot(1);
-    }
+    if (sms_forward_slot_enabled(0)) sync_sms_slot(0);
+    if (sim_slots_cfg() >= 2 && sms_forward_slot_enabled(1)) sync_sms_slot(1);
     refresh_wan_snapshot();
     refresh_hotspot_snapshot();
 }
 
 // Run initial WAN + hotspot (+ optional SMS forward) sync at 1.2s, then every 30s for minimal standby power.
-uloop.timer(1200, trigger_periodic);
+init_periodic_timer = uloop.timer(1200, () => {
+    init_periodic_timer = null;
+    trigger_periodic();
+});
 sms_timer = uloop.timer(30000, function() {
     if (stopping) return;
     trigger_periodic();
     if (sms_timer) sms_timer.set(30000);
 });
 uloop.run();
+if (bus) bus.disconnect();

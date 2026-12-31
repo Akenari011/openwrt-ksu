@@ -20,3 +20,18 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Third-Party Components and Bundled Binaries:
+
+1. `assets/bin/bixi-lpac` (standalone helper executable invoked as a separate process):
+   - Built from `estkme-group/lpac` v2.3.0 (https://github.com/estkme-group/lpac,
+     licensed under LGPL-2.1 / MIT / AGPL-3.0 as specified upstream) combined with
+     `third_party/bixi-euicc/bixi-lpac-qmi-qrtr.c` (GPL-3.0-or-later) and
+     `third_party/bixi-euicc/lpac-stdio.patch`.
+   - Complete corresponding source code and reproducible build script are provided
+     in `third_party/bixi-euicc/` and `scripts/build_bixi_lpac.sh`.
+
+2. `assets/apks/luci-theme-aurora*` & `luci-app-aurora-config*`:
+   - Upstream packages from `eamonxg/luci-theme-aurora` (Apache-2.0).

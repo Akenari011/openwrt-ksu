@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"syscall"
@@ -12,11 +13,10 @@ import (
 const defaultFixedLanIP = "192.168.43.1"
 
 var (
-	fixedIPMu        sync.Mutex
-	boundFixedIface  string
-	boundFixedIP     string
-	boundFixedOwned  bool
-	lastFixedErrText string
+	fixedIPMu       sync.Mutex
+	boundFixedIface string
+	boundFixedIP    string
+	boundFixedOwned bool
 )
 
 // validateFixedLanIP validates an optional fixed hotspot host IPv4 address.
@@ -146,7 +146,6 @@ func cleanupFixedHotspotIP() {
 	fixedIPMu.Lock()
 	defer fixedIPMu.Unlock()
 	removeOwnedFixedIPLocked()
-	lastFixedErrText = ""
 }
 
 // ensureFixedHotspotIP idempotently attaches desiredIP/32 (with noprefixroute) to the active
@@ -158,13 +157,11 @@ func ensureFixedHotspotIP(iface, dynamicIP, desiredIP string) (activeIP string, 
 	cleanIP, err := validateFixedLanIP(desiredIP)
 	if err != nil {
 		removeOwnedFixedIPLocked()
-		lastFixedErrText = err.Error()
 		return "", err.Error()
 	}
 
 	if iface == "" || dynamicIP == "" || cleanIP == "" {
 		removeOwnedFixedIPLocked()
-		lastFixedErrText = ""
 		return "", ""
 	}
 
@@ -178,15 +175,12 @@ func ensureFixedHotspotIP(iface, dynamicIP, desiredIP string) (activeIP string, 
 		boundFixedIface = iface
 		boundFixedIP = cleanIP
 		boundFixedOwned = false
-		lastFixedErrText = ""
 		return cleanIP, ""
 	}
 
 	if otherIf, clash := hasNonHotspotIPConflict(iface, cleanIP); clash {
 		removeOwnedFixedIPLocked()
-		msg := fmt.Sprintf("固定 IP %s 与网卡 %s 冲突，已跳过绑定", cleanIP, otherIf)
-		lastFixedErrText = msg
-		return "", msg
+		return "", fmt.Sprintf("固定 IP %s 与网卡 %s 冲突，已跳过绑定", cleanIP, otherIf)
 	}
 
 	if !ifaceHasIPv4(iface, cleanIP) {
@@ -195,31 +189,27 @@ func ensureFixedHotspotIP(iface, dynamicIP, desiredIP string) (activeIP string, 
 			// Fallback without noprefixroute on older iproute2 builds
 			rc2, out2, errStr2 := runAndroidCmd(3*time.Second, "/system/bin/ip", "addr", "add", cleanIP+"/32", "dev", iface)
 			if rc2 != 0 && !ifaceHasIPv4(iface, cleanIP) {
-				msg := lastLine(errStr+"\n"+out+"\n"+errStr2+"\n"+out2, "绑定固定热点 IP 失败")
-				lastFixedErrText = msg
-				return "", msg
+				return "", lastLine(errStr+"\n"+out+"\n"+errStr2+"\n"+out2, "绑定固定热点 IP 失败")
 			}
 		}
 	}
 
 	if !ifaceHasIPv4(iface, cleanIP) {
-		msg := fmt.Sprintf("固定 IP %s 未能生效于 %s", cleanIP, iface)
-		lastFixedErrText = msg
-		return "", msg
+		return "", fmt.Sprintf("固定 IP %s 未能生效于 %s", cleanIP, iface)
 	}
 
 	boundFixedIface = iface
 	boundFixedIP = cleanIP
 	boundFixedOwned = true
-	lastFixedErrText = ""
 	return cleanIP, ""
 }
 
-// startNetlinkAddrWatcher opens a blocking AF_NETLINK NETLINK_ROUTE socket subscribed to
-// link and IPv4 address changes (0% standby CPU). Any hotspot interface bring-up or address
-// assignment triggers a debounced notification on notifyCh in <1s.
+// startNetlinkAddrWatcher opens an epoll-backed AF_NETLINK NETLINK_ROUTE socket subscribed to
+// link and IPv4 address changes with zero periodic standby wakeups.
+// Uses trailing-edge debouncing so a rapid RTM_NEWLINK -> RTM_NEWADDR sequence during hotspot
+// startup never drops the address assignment notification, and recovers seamlessly from ENOBUFS.
 func startNetlinkAddrWatcher(stopCh <-chan struct{}, notifyCh chan<- struct{}) {
-	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC, syscall.NETLINK_ROUTE)
+	fd, err := syscall.Socket(syscall.AF_NETLINK, syscall.SOCK_RAW|syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK, syscall.NETLINK_ROUTE)
 	if err != nil {
 		return
 	}
@@ -237,38 +227,119 @@ func startNetlinkAddrWatcher(stopCh <-chan struct{}, notifyCh chan<- struct{}) {
 		return
 	}
 
-	// Set a 2s recv timeout so goroutine exits promptly when stopCh closes without busy spinning.
-	tv := syscall.Timeval{Sec: 2, Usec: 0}
-	_ = syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv)
+	epfd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
+	if err != nil {
+		_ = syscall.Close(fd)
+		return
+	}
+	wakeR, wakeW, err := os.Pipe()
+	if err != nil {
+		_ = syscall.Close(epfd)
+		_ = syscall.Close(fd)
+		return
+	}
+	_ = syscall.SetNonblock(int(wakeR.Fd()), true)
+
+	evNL := syscall.EpollEvent{Events: syscall.EPOLLIN, Fd: int32(fd)}
+	evWake := syscall.EpollEvent{Events: syscall.EPOLLIN, Fd: int32(wakeR.Fd())}
+	if err := syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, &evNL); err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		_ = syscall.Close(epfd)
+		_ = syscall.Close(fd)
+		return
+	}
+	if err := syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, int(wakeR.Fd()), &evWake); err != nil {
+		_ = wakeR.Close()
+		_ = wakeW.Close()
+		_ = syscall.Close(epfd)
+		_ = syscall.Close(fd)
+		return
+	}
+
+	go func() {
+		<-stopCh
+		_, _ = wakeW.Write([]byte{1})
+		_ = wakeW.Close()
+	}()
 
 	go func() {
 		defer syscall.Close(fd)
-		buf := make([]byte, 8192)
-		var lastSent time.Time
-		for {
+		defer syscall.Close(epfd)
+		defer wakeR.Close()
+
+		const debounceMs = 350
+		events := make([]syscall.EpollEvent, 4)
+		buf := make([]byte, 16384)
+		pending := false
+		var fireAt time.Time
+
+		emit := func() {
 			select {
-			case <-stopCh:
-				return
+			case notifyCh <- struct{}{}:
 			default:
 			}
-			n, _, err := syscall.Recvfrom(fd, buf, 0)
+		}
+
+		for {
+			waitMs := -1
+			if pending {
+				rem := time.Until(fireAt)
+				if rem <= 0 {
+					pending = false
+					emit()
+					continue
+				}
+				waitMs = int(rem.Milliseconds())
+				if waitMs < 1 {
+					waitMs = 1
+				}
+			}
+
+			nEv, err := syscall.EpollWait(epfd, events, waitMs)
 			if err != nil {
-				if err == syscall.EINTR || err == syscall.EAGAIN || err == syscall.EWOULDBLOCK {
+				if err == syscall.EINTR {
 					continue
 				}
 				return
 			}
-			if n <= 0 {
+			if nEv == 0 && pending {
+				pending = false
+				emit()
 				continue
 			}
-			now := time.Now()
-			if now.Sub(lastSent) < 350*time.Millisecond {
-				continue
+
+			gotEvent := false
+			for i := 0; i < nEv; i++ {
+				if int(events[i].Fd) == int(wakeR.Fd()) {
+					return
+				}
+				if int(events[i].Fd) == fd {
+					// Drain all queued netlink packets (and recover cleanly on ENOBUFS).
+					for {
+						n, _, rerr := syscall.Recvfrom(fd, buf, 0)
+						if rerr != nil {
+							if rerr == syscall.EAGAIN || rerr == syscall.EWOULDBLOCK {
+								break
+							}
+							if rerr == syscall.EINTR {
+								continue
+							}
+							if rerr == syscall.ENOBUFS {
+								gotEvent = true
+								break
+							}
+							return
+						}
+						if n > 0 {
+							gotEvent = true
+						}
+					}
+				}
 			}
-			lastSent = now
-			select {
-			case notifyCh <- struct{}{}:
-			default:
+			if gotEvent {
+				pending = true
+				fireAt = time.Now().Add(debounceMs * time.Millisecond)
 			}
 		}
 	}()

@@ -17,10 +17,12 @@ chmod 1777 /tmp
 chown ubus:ubus /var/run/ubus 2>/dev/null || true
 printf 'CST-8\n' > /tmp/TZ
 [ -f /etc/TZ ] || printf 'CST-8\n' > /etc/TZ
-if [ -r /proc/device-tree/model ]; then
+if [ -n "${BIXI_HOST_MODEL:-}" ]; then
+    printf '%s\n' "$BIXI_HOST_MODEL" > /tmp/sysinfo/model
+elif [ -r /proc/device-tree/model ]; then
     tr -d '\000' < /proc/device-tree/model > /tmp/sysinfo/model 2>/dev/null || true
 fi
-[ -s /tmp/sysinfo/model ] || printf 'Xiaomi MIX Flip 2\n' > /tmp/sysinfo/model
+[ -s /tmp/sysinfo/model ] || printf 'Qualcomm Android Device\n' > /tmp/sysinfo/model
 rm -rf /var/run/ubus/ubus.sock /tmp/luci-indexcache* /tmp/luci-modulecache/* \
     /tmp/unisoc-modem/lock-jobs /tmp/unisoc-data-sim/lock-jobs \
     /tmp/unisoc-modem/sms-job /tmp/unisoc-modem/sms-submit.lock \
@@ -47,9 +49,17 @@ CONTAINER_LOG=/run/bixi-owrt/container.log
 supervise() {
     name=$1; shift
     (
-        while [ "$STOP" = 0 ]; do
-            "$@" >/dev/null 2>>"$CONTAINER_LOG" || true
-            [ "$STOP" = 0 ] || break
+        trap 'exit 0' TERM INT HUP
+        while :; do
+            rc=0
+            "$@" >/dev/null 2>>"$CONTAINER_LOG" || rc=$?
+            ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo '-')
+            if [ "$rc" -ge 128 ]; then
+                sig=$((rc - 128))
+                printf '[%s] supervise: %s exited rc=%d (signal %d)\n' "$ts" "$name" "$rc" "$sig" >>"$CONTAINER_LOG"
+            elif [ "$rc" -ne 0 ]; then
+                printf '[%s] supervise: %s exited rc=%d\n' "$ts" "$name" "$rc" >>"$CONTAINER_LOG"
+            fi
             sleep 2
         done
     ) &
@@ -95,11 +105,18 @@ fi
 
 # 4. Start battery-history, traffic, and sms-forward daemons.
 if [ -x /usr/libexec/unisoc-modem/battery-history ]; then
-    UNISOC_BATTERY_BOARD=bixi /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history probe >/dev/null 2>&1 && \
-        supervise battery-history /usr/bin/env UNISOC_BATTERY_BOARD=bixi /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history || true
+    UNISOC_BATTERY_BOARD=android /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history probe >/dev/null 2>&1 && \
+        supervise battery-history /usr/bin/env UNISOC_BATTERY_BOARD=android /usr/bin/ucode /usr/libexec/unisoc-modem/battery-history || true
 fi
 if [ -x /usr/libexec/unisoc-modem/traffic ]; then
-    supervise traffic /usr/bin/env MU300_TRAFFIC_SIM_SLOTS=2 MU300_TRAFFIC_DEVICES='["rmnet_data0","rmnet_data1","rmnet_data2","rmnet_data3"]' /usr/bin/ucode -g 1000 /usr/libexec/unisoc-modem/traffic
+    rmnet_json=""
+    for p in /sys/class/net/rmnet_data*; do
+        [ -d "$p" ] || continue
+        d="${p##*/}"
+        rmnet_json="${rmnet_json:+${rmnet_json},}\"${d}\""
+    done
+    [ -n "$rmnet_json" ] || rmnet_json='"rmnet_data0","rmnet_data1","rmnet_data2","rmnet_data3"'
+    supervise traffic /usr/bin/env MU300_TRAFFIC_SIM_SLOTS=2 "MU300_TRAFFIC_DEVICES=[${rmnet_json}]" /usr/bin/ucode -g 1000 /usr/libexec/unisoc-modem/traffic
 fi
 if [ -x /usr/libexec/unisoc-modem/sms-forward ]; then
     supervise sms-forward /usr/libexec/unisoc-modem/sms-forward run
@@ -161,8 +178,6 @@ if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ]; then
     if [ -z "${BIXI_OWRT_FIXED_IP:-}" ] && [ -z "${BIXI_OWRT_LAN_IP:-}" ]; then
         add_lan_listen "10.42.0.1"
     fi
-elif [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
-    add_lan_listen "10.42.0.1"
 fi
 
 # shellcheck disable=SC2086

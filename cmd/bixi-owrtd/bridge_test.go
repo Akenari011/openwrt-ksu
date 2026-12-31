@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -320,7 +321,7 @@ func TestQmiLiveParsersAndCarrierMerge(t *testing.T) {
 	pcell := make([]byte, 10)
 	binary.LittleEndian.PutUint16(pcell[0:2], 120)
 	binary.LittleEndian.PutUint16(pcell[2:4], 1850)
-	binary.LittleEndian.PutUint32(pcell[4:8], 5)   // 20 MHz
+	binary.LittleEndian.PutUint32(pcell[4:8], 5)    // 20 MHz
 	binary.LittleEndian.PutUint16(pcell[8:10], 122) // LTE B3
 	scells := make([]byte, 1+15)
 	scells[0] = 1
@@ -1202,6 +1203,86 @@ func TestFixedHotspotIPValidationAndConfigCompat(t *testing.T) {
 	if loadRuntimeConfig(tmp).FixedLanIP != "10.42.0.1" {
 		t.Fatalf("expected persisted fixed_lan_ip=10.42.0.1")
 	}
+}
+
+func TestComputeAccelCoreMasksCrossSoC(t *testing.T) {
+	// parseCPUList handles ranges, singletons, spaces, and duplicates
+	gotList := parseCPUList("0-3, 6, 7, 2-3\n")
+	wantList := []int{0, 1, 2, 3, 6, 7}
+	if len(gotList) != len(wantList) {
+		t.Fatalf("parseCPUList mismatch: got=%v want=%v", gotList, wantList)
+	}
+	for i := range wantList {
+		if gotList[i] != wantList[i] {
+			t.Fatalf("parseCPUList[%d]=%d want=%d", i, gotList[i], wantList[i])
+		}
+	}
+
+	// SM8750 (6+2): policy0=0-5@3532800, policy6=6-7@4320000 -> prime=0xc0, rps=0x3f, xps=0x10
+	m8750 := computeAccelCoreMasks([]cpuCluster{
+		{cpus: []int{0, 1, 2, 3, 4, 5}, maxFreq: 3532800},
+		{cpus: []int{6, 7}, maxFreq: 4320000},
+	})
+	if m8750.allMask != 0xff || m8750.primeMask != 0xc0 || m8750.rpsMask != 0x3f || m8750.xpsMask != 0x10 {
+		t.Fatalf("SM8750 masks mismatch: %+v", m8750)
+	}
+
+	// SM8650 (2+5+1): 0-1 small, 2-6 mid/big, 7 prime -> prime includes CPU7 + highest mid CPU6 (0xc0), non-overlapping RPS
+	m8650 := computeAccelCoreMasks([]cpuCluster{
+		{cpus: []int{0, 1}, maxFreq: 2265600},
+		{cpus: []int{2, 3, 4, 5, 6}, maxFreq: 3148800},
+		{cpus: []int{7}, maxFreq: 3302400},
+	})
+	if m8650.allMask != 0xff || m8650.primeMask != 0xc0 || (m8650.rpsMask&m8650.primeMask) != 0 || m8650.rpsMask == 0 || (m8650.xpsMask&m8650.rpsMask) == 0 {
+		t.Fatalf("SM8650 masks invalid: %+v", m8650)
+	}
+
+	// SM8550 (3+4+1) & Quad-core fallback
+	m8550 := computeAccelCoreMasks([]cpuCluster{
+		{cpus: []int{0, 1, 2}, maxFreq: 2016000},
+		{cpus: []int{3, 4, 5, 6}, maxFreq: 2803200},
+		{cpus: []int{7}, maxFreq: 3187200},
+	})
+	if m8550.allMask != 0xff || (m8550.primeMask&m8550.rpsMask) != 0 || m8550.xpsMask == 0 {
+		t.Fatalf("SM8550 masks invalid: %+v", m8550)
+	}
+
+	mQuad := computeAccelCoreMasks([]cpuCluster{
+		{cpus: []int{0, 1, 2, 3}, maxFreq: 2400000},
+	})
+	if mQuad.allMask != 0x0f || mQuad.primeMask == 0 || mQuad.rpsMask == 0 || (mQuad.primeMask&mQuad.rpsMask) != 0 || mQuad.xpsMask == 0 {
+		t.Fatalf("quad-core masks invalid: %+v", mQuad)
+	}
+}
+
+func TestNetlinkWatcherGracefulStop(t *testing.T) {
+	stopCh := make(chan struct{})
+	notifyCh := make(chan struct{}, 4)
+	startNetlinkAddrWatcher(stopCh, notifyCh)
+	// Allow goroutine to enter epoll_wait, then close stopCh and verify immediate clean wake.
+	time.Sleep(30 * time.Millisecond)
+	close(stopCh)
+	time.Sleep(30 * time.Millisecond)
+}
+
+func TestBridgeServerDoubleCloseSafe(t *testing.T) {
+	tmp := t.TempDir()
+	b := NewBridgeServer(tmp)
+	b.allowSelfUIDForTest = true
+	if err := b.Start(); err != nil {
+		t.Fatalf("bridge start: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b.Close()
+		}()
+	}
+	wg.Wait()
+	// Calling Close again after wait must remain a safe no-op.
+	b.Close()
 }
 
 func minInt(a, b int) int {

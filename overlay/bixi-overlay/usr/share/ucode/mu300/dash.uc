@@ -121,10 +121,14 @@ function detect_external_usb(base) {
     return usb;
 }
 
+function battery_history_ready() {
+    return (exists('/etc/mu300/battery/battery.csv') || exists('/run/unisoc-battery-history/present')) ? 1 : 0;
+}
+
 function bixi_power() {
     const base='/sys/class/power_supply';
     let usb=detect_external_usb(base);
-    let hist_ready=exists('/etc/mu300/battery/history.tsv')?1:0;
+    let hist_ready=battery_history_ready();
     // On Android host kernels, /sys/class/power_supply/battery already aggregates dual cells accurately.
     if(IS_ANDROID_HOST && exists(base+'/battery') && rd(base+'/battery/present')!='0') {
         let bp=base+'/battery';
@@ -188,7 +192,7 @@ export function power() {
     return {present:battery?1:0,capacity:battery?num(rd(battery+'/capacity')):null,
         status:pst,
         volt:volts!=null && volts>0?+sprintf('%.2f',volts/1000000.0):null,
-        ua:pua,usb,history_ready:exists('/etc/mu300/battery/history.tsv')?1:0};
+        ua:pua,usb,history_ready:battery_history_ready()};
 };
 
 export function boot() {
@@ -309,7 +313,7 @@ function bixi_wifi_status(cfg_dev) {
         width:text(hs.width ?? hsc.width) || std,
         country:country,enc:text(hs.security ?? hsc.security) || 'open',
         hidden:(hs.hidden ?? hsc.hidden)?1:0,
-        ip:text(hs.ip ?? hsc.ip),
+        ip:text(hs.fixed_ip ?? hs.ip ?? hsc.ip),
         device:active?device(hs.iface ?? hsc.iface ?? cfg_dev):null,hostapd_active:active
     };
 };
@@ -368,6 +372,7 @@ export function info(slot) {
     }
     let stations=(bixi_wifi && !bixi_wifi.hostapd_active)?{rows:[],count:0}:clients(wd,bus,bymac);
     let hapd=bixi_wifi?{status:bixi_wifi.hostapd_active?'ENABLED':'DISABLED'}:(wd?call(bus,'hostapd.'+wd,'get_status'):{});
+    if(bus) bus.disconnect();
     let cpu=split(split(rd('/proc/stat'),'\n')[0],/[ \t]+/), total=0;
     for(let i=1;i<=8;i++)total+=num(cpu[i]) || 0;
     let freqs=[];
@@ -449,10 +454,9 @@ export function info(slot) {
     let bridge_alive=exists('/run/bixi-owrt/bridge.sock');
     let urc=fs.stat(ROOT+'/run/mu300-at/urc/stty_nr0.log');
     let ht=replace(wifi.htmode || '',/[^0-9]/g,'');
-    let width_str=wifi.width || (ht?substr(ht,0,2)+' MHz':null);
+    let width_str=wifi.width || (ht?ht+' MHz':null);
     let modem_alive=(atd || bridge_alive || (urc && now-urc.mtime<240))?1:0;
-    let model_name=text(rd('/tmp/sysinfo/model') || replace(rd('/proc/device-tree/model'),/\x00/g,''));
-    if(!model_name && board()=='bixi')model_name='Xiaomi MIX Flip 2 (bixi)';
+    let model_name=text(getenv('BIXI_HOST_MODEL') || rd('/tmp/sysinfo/model') || replace(rd('/proc/device-tree/model'),/\x00/g,'')) || 'Qualcomm Android Device';
     let lan_ip=(bixi_wifi && bixi_wifi.hostapd_active && bixi_wifi.ip) ? bixi_wifi.ip : address(rows4,lan,false);
     let data_paused=(bixi_wan.data_enabled===false || exists('/run/mu300-mobile-data-down'))?1:0;
     let slot_wan_up=(!viewing_other_slot && wan_up)?1:0;
@@ -490,7 +494,9 @@ export function status(slot,cells) {
     let fast=busy || owner(dir+'/fast.lck'), failed=false;
     let mode=cage<0 || cage>=5?'full':sage<0 || sage>=1?'fast':null;
     if(mode && !(mode=='full'?busy:fast)) {
-        let r=connect(null,2)?.call('mu300.modem','collect',{slot,mode});
+        let sbus=connect(null,2);
+        let r=sbus?.call('mu300.modem','collect',{slot,mode});
+        if(sbus) sbus.disconnect();
         failed=!r?.started && !r?.busy;
         if(mode=='full' && (r?.started || r?.busy))busy=true;
     }

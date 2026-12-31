@@ -323,6 +323,10 @@ func (d *daemonSupervisor) run() int {
 	d.bridge.replayPersistedHostState()
 
 	stopWatchCh := make(chan struct{})
+	var stopWatchOnce sync.Once
+	closeStopWatch := func() {
+		stopWatchOnce.Do(func() { close(stopWatchCh) })
+	}
 	netlinkCh := make(chan struct{}, 2)
 	startNetlinkAddrWatcher(stopWatchCh, netlinkCh)
 
@@ -338,7 +342,7 @@ func (d *daemonSupervisor) run() int {
 				}
 				continue
 			}
-			close(stopWatchCh)
+			closeStopWatch()
 			d.mu.Lock()
 			d.stopping = true
 			if d.cmd != nil && d.cmd.Process != nil {
@@ -353,6 +357,7 @@ func (d *daemonSupervisor) run() int {
 			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 			lockFile.Close()
 			os.Exit(0)
+			return
 		}
 	}()
 
@@ -467,7 +472,11 @@ func (d *daemonSupervisor) run() int {
 		}
 		logPath := filepath.Join(runDir, "container.log")
 		rotateLogIfLarge(logPath, maxDaemonLogSize)
-		logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if logFile != nil {
+			_, _ = fmt.Fprintf(logFile, "=== container start %s (port=%d lan=%s fixed=%s) ===\n",
+				time.Now().Format("2006-01-02 15:04:05"), cfg.Port, lanIP, fixedIP)
+		}
 
 		startedAt := time.Now()
 		cmd := startContainerCmd(d.baseDir, extraEnv, []string{"/usr/libexec/bixi-container-init"}, true)
@@ -529,6 +538,17 @@ func (d *daemonSupervisor) run() int {
 				backoff *= 2
 			}
 		case <-d.reloadCh:
+			// Coalesce back-to-back reload triggers (e.g., RPC + Netlink) into a single restart.
+			drainTimer := time.NewTimer(250 * time.Millisecond)
+		drainLoop:
+			for {
+				select {
+				case <-d.reloadCh:
+				case <-drainTimer.C:
+					break drainLoop
+				}
+			}
+			drainTimer.Stop()
 			backoff = 2 * time.Second
 			killProcessGroup(cmd.Process.Pid, 4*time.Second)
 			<-doneCh
@@ -579,7 +599,7 @@ func buildStatusObj(baseDir string) map[string]any {
 	}
 	rt := detectHotspotRuntime()
 	hsStatus := readJSONMap(filepath.Join(runDir, "hotspot", "status.json"))
-	fixedActive := cfg.ListenLAN && rt.Active && cfg.FixedLanIP != "" && ifaceHasIPv4(rt.Iface, cfg.FixedLanIP)
+	fixedActive := rt.Active && cfg.FixedLanIP != "" && ifaceHasIPv4(rt.Iface, cfg.FixedLanIP)
 	fixedConflict := ""
 	if hsStatus != nil {
 		fixedConflict = jsonStr(hsStatus["fixed_ip_conflict"])

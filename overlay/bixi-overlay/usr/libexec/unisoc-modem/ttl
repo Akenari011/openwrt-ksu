@@ -1,5 +1,5 @@
 #!/bin/sh
-# Panel adapter for bixi host nftables TTL bridge.
+# Panel adapter for Android host iptables/ip6tables TTL mangle bridge.
 set -u
 export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
 BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}

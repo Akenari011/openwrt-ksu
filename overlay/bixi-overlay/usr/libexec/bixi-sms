@@ -10,10 +10,8 @@
 'use strict';
 
 import * as fs from 'fs';
-import * as socket from 'socket';
-import * as uloop from 'uloop';
+import { call_json } from '/usr/share/ucode/mu300/bixi_bridge.uc';
 
-const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
 const SIM_SLOT = (getenv('MU300_SIM_SLOT') == '1') ? 1 : 0;
 const POOL_DIR = getenv('MU300_SMS_POOL') || (SIM_SLOT == 1 ? '/etc/mu300/sms/sim1' : '/etc/mu300/sms');
 const MAX_RESP_BYTES = 524288;
@@ -57,7 +55,7 @@ function utf8_truncate(str, max_bytes) {
 function pad_right(s, width) {
     let str = '' + (s == null ? '' : s);
     str = replace(str, /[\r\n\t]+/g, ' ');
-    if (length(str) > width) return utf8_truncate(str, width);
+    if (length(str) > width) str = utf8_truncate(str, width);
     while (length(str) < width) str += ' ';
     return str;
 }
@@ -72,42 +70,8 @@ function norm_dir(d) {
     return (d == 'out' || d == 'mo') ? 'mo' : 'mt';
 }
 
-let uloop_inited = false;
 function bridge_call(req_obj, timeout_ms) {
-    let tmo = timeout_ms || 25000;
-    let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, min(tmo, 2000));
-    if (!peer) return { ok: false, error: 'bridge socket unavailable' };
-    let wire = sprintf('%J\n', req_obj);
-    if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
-        peer.close();
-        return { ok: false, error: 'bridge send failed' };
-    }
-    if (!uloop_inited) { uloop.init(); uloop_inited = true; }
-    let buf = '', timed_out = false, reader = null, timer = null;
-    function stop_wait() {
-        if (timer) { timer.cancel(); timer = null; }
-        if (reader) { reader.delete(); reader = null; }
-        uloop.end();
-    }
-    timer = uloop.timer(tmo, () => { timed_out = true; stop_wait(); });
-    reader = uloop.handle(peer, () => {
-        let chunk = peer.recv(16384, socket.MSG_DONTWAIT);
-        if (chunk == null || !length(chunk)) { stop_wait(); return; }
-        buf += chunk;
-        if (length(buf) >= MAX_RESP_BYTES) { stop_wait(); return; }
-        let nl = index(buf, '\n');
-        if (nl >= 0) { buf = substr(buf, 0, nl); stop_wait(); }
-    }, uloop.ULOOP_READ);
-    if (reader) uloop.run(); else stop_wait();
-    peer.close();
-    if (timed_out) return { ok: false, error: 'bridge request timed out' };
-    buf = trim(buf);
-    if (!length(buf)) return { ok: false, error: 'empty bridge response' };
-    try {
-        return json(buf);
-    } catch (e) {
-        return { ok: false, error: 'invalid bridge JSON' };
-    }
+    return call_json(req_obj, timeout_ms || 25000, MAX_RESP_BYTES);
 }
 
 function mirror_to_pool(messages, max_id) {

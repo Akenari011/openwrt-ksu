@@ -3,6 +3,7 @@
 // for containerized OpenWrt when bare-metal procd/netifd/logd are replaced by bixi-container-init.
 import * as fs from 'fs';
 import * as rtnl from 'rtnl';
+import { statvfs as luci_statvfs } from 'luci.core';
 import { cursor } from 'uci';
 
 function rd(p) { return trim(fs.readfile(p) || ''); }
@@ -42,20 +43,29 @@ function detect_rootfs_type() {
 }
 
 function detect_system_soc() {
+    let envSoc = trim(getenv('BIXI_HOST_SOC') || '');
+    let compat = lc(replace(rd('/proc/device-tree/compatible'), /\x00/g, ' '));
+    let probe = lc(envSoc) + ' ' + compat;
+    if (index(probe, 'sm8850') >= 0) return 'Qualcomm Snapdragon 8 Elite Gen 5 (SM8850)';
+    if (index(probe, 'sm8750') >= 0 || index(probe, 'sun') >= 0 || index(probe, 'bixi') >= 0)
+        return 'Qualcomm Snapdragon 8 Elite (SM8750)';
+    if (index(probe, 'sm8650') >= 0 || index(probe, 'pineapple') >= 0) return 'Qualcomm Snapdragon 8 Gen 3 (SM8650)';
+    if (index(probe, 'sm8550') >= 0 || index(probe, 'kalama') >= 0) return 'Qualcomm Snapdragon 8 Gen 2 (SM8550)';
+    if (index(probe, 'sm8475') >= 0) return 'Qualcomm Snapdragon 8+ Gen 1 (SM8475)';
+    if (index(probe, 'sm8450') >= 0 || index(probe, 'taro') >= 0) return 'Qualcomm Snapdragon 8 Gen 1 (SM8450)';
+    if (index(probe, 'sm8350') >= 0 || index(probe, 'lahaina') >= 0) return 'Qualcomm Snapdragon 888 (SM8350)';
+    if (index(probe, 'sm8250') >= 0 || index(probe, 'kona') >= 0) return 'Qualcomm Snapdragon 865 (SM8250)';
+    if (envSoc) return 'Qualcomm ' + envSoc;
     let raw = rd('/proc/cpuinfo');
     let hw = match(raw, /Hardware\s*:\s*([^\n]+)/);
     if (hw && trim(hw[1])) return trim(hw[1]);
-    let compat = replace(rd('/proc/device-tree/compatible'), /\x00/g, ' ');
-    if (index(compat, 'sm8750') >= 0 || index(compat, 'sun') >= 0 || index(compat, 'bixi') >= 0)
-        return 'Qualcomm Snapdragon 8 Elite (SM8750)';
-    if (index(compat, 'sm8650') >= 0) return 'Qualcomm Snapdragon 8 Gen 3 (SM8650)';
-    if (index(compat, 'sm8550') >= 0) return 'Qualcomm Snapdragon 8 Gen 2 (SM8550)';
     return 'ARM64 Qualcomm Mobile Platform';
 }
 
 function board_info() {
-    let model = replace(rd('/proc/device-tree/model'), /\x00/g, '') || 'Xiaomi MIX Flip 2';
-    let compat = split(rd('/proc/device-tree/compatible'), '\x00')[0] || 'xiaomi,bixi';
+    let dtModel = trim(replace(rd('/proc/device-tree/model'), /\x00/g, ''));
+    let model = trim(getenv('BIXI_HOST_MODEL') || '') || rd('/tmp/sysinfo/model') || dtModel || 'Qualcomm Android Device';
+    let compat = split(rd('/proc/device-tree/compatible'), '\x00')[0] || 'android,arm64';
     return {
         kernel: rd('/proc/sys/kernel/osrelease'),
         hostname: get_hostname(),
@@ -70,8 +80,8 @@ function board_info() {
 function stat_kib(path) {
     // OpenWrt `system.info` reports root/tmp in KiB for LuCI 25_storage.js
     try {
-        if (type(fs.statvfs) == 'function') {
-            let st = fs.statvfs(path);
+        if (type(luci_statvfs) == 'function') {
+            let st = luci_statvfs(path);
             if (st && st.blocks > 0) {
                 let unit = st.frsize || st.bsize || 4096;
                 let total = int((st.blocks * unit) / 1024);

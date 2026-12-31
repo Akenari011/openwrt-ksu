@@ -37,31 +37,45 @@ type mdnsCacheEntry struct {
 }
 
 var (
-	sysMu            sync.Mutex
-	hsCacheMu        sync.Mutex
-	hsCache          hotspotRuntime
-	hsCacheAt        time.Time
-	hsCacheTTL       = 3 * time.Second
-	idleMu           sync.Mutex
-	idleLastActiveAt = time.Now()
-	leaseSeenMu      sync.Mutex
-	leaseFirstSeen   = map[string]int64{}
-	mdnsCacheMu      sync.Mutex
-	mdnsHostCache    = map[string]mdnsCacheEntry{}
-	nftProbeMu       sync.Mutex
-	nftProbeAt       time.Time
-	nftFlowSupported bool
-	nftBinPath       string
-	cpuBaselineOnce  sync.Once
-	reMacAddr        = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
-	reStationHead    = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
-	reIpNeigh        = regexp.MustCompile(`^([0-9.]+)\s+(?:dev\s+(\S+)\s+)?lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
-	reDigitsOnly     = regexp.MustCompile(`^[0-9]+$`)
-	reXmlString      = regexp.MustCompile(`<string\s+name="([^"]+)"[^>]*>([^<]*)</string>`)
-	reXmlInt         = regexp.MustCompile(`<int\s+name="([^"]+)"\s+value="(-?\d+)"\s*/>`)
-	reXmlBool        = regexp.MustCompile(`<boolean\s+name="([^"]+)"\s+value="(true|false)"\s*/>`)
+	sysMu             sync.Mutex
+	hsCacheMu         sync.Mutex
+	hsCache           hotspotRuntime
+	hsCacheAt         time.Time
+	hsCacheTTL        = 3 * time.Second
+	idleMu            sync.Mutex
+	idleLastActiveAt  = time.Now()
+	leaseSeenMu       sync.Mutex
+	leaseFirstSeen    = map[string]int64{}
+	mdnsCacheMu       sync.Mutex
+	mdnsHostCache     = map[string]mdnsCacheEntry{}
+	nftProbeMu        sync.Mutex
+	nftProbeAt        time.Time
+	nftFlowSupported  bool
+	nftBinPath        string
+	cpuBaselineOnce   sync.Once
+	reMacAddr         = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
+	reStationHead     = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
+	reIpNeigh         = regexp.MustCompile(`^([0-9.]+)\s+(?:dev\s+(\S+)\s+)?lladdr\s+([0-9a-fA-F:]{17})\s+(\S+)`)
+	reDigitsOnly      = regexp.MustCompile(`^[0-9]+$`)
+	reXmlString       = regexp.MustCompile(`<string\s+name="([^"]+)"[^>]*>([^<]*)</string>`)
+	reXmlInt          = regexp.MustCompile(`<int\s+name="([^"]+)"\s+value="(-?\d+)"\s*/>`)
+	reXmlBool         = regexp.MustCompile(`<boolean\s+name="([^"]+)"\s+value="(true|false)"\s*/>`)
 	reParcelFirstWord = regexp.MustCompile(`0x00000000:\s+([0-9a-fA-F]{8})`)
 	reTetherClient    = regexp.MustCompile(`client:\s*/?((?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})\s*\(([0-9a-fA-F:]{17})\)`)
+	reIwChannel       = regexp.MustCompile(`channel\s+(\d+)\s+\((\d+)\s+MHz\)(?:,\s+width:\s+(\d+)\s+MHz)?`)
+	reCountryCode     = regexp.MustCompile(`\b([A-Z]{2})\b`)
+	reSoftApSsid      = regexp.MustCompile(`SoftApConfiguration:[^\n]*SSID:\s*"([^"]+)"`)
+	reSoftApSec       = regexp.MustCompile(`SoftApConfiguration:[^\n]*SecurityType:\s*(\d+)`)
+	reSoftApHidden    = regexp.MustCompile(`SoftApConfiguration:[^\n]*HiddenSSID:\s*true`)
+	reAnyMac          = regexp.MustCompile(`(?i)\b((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\b`)
+	rePrivIPv4        = regexp.MustCompile(`\b((?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})\b`)
+	reDhcpHost        = regexp.MustCompile(`(?i)(?:hostname|hostName|host)\s*[=:]\s*"?([A-Za-z0-9._-]{1,63})"?`)
+	reWhitespaceRun   = regexp.MustCompile(`[\r\n\t]+`)
+	reSmsPhone        = regexp.MustCompile(`^[+0-9]+$`)
+	rePolicyName      = regexp.MustCompile(`^policy[0-9]+$`)
+	reThermalZone     = regexp.MustCompile(`^thermal_zone([0-9]+)$`)
+	reCpuDir          = regexp.MustCompile(`^cpu([0-9]+)$`)
+	reNfcState        = regexp.MustCompile(`mState=([a-zA-Z_]+)`)
 )
 
 func runAndroidCmdStdin(timeout time.Duration, stdinData string, name string, args ...string) (int, string, string) {
@@ -233,16 +247,16 @@ func readAndroidSoftApXML() softApXmlConfig {
 }
 
 type hotspotRuntime struct {
-	Active     bool
-	Iface      string
-	IP         string
-	SSID       string
-	Passphrase string
-	Band       string // bg, a, 6ghz
-	Standard   string // 5, 6, 7
-	Channel    string
-	Freq       int
-	Width      string
+	Active          bool
+	Iface           string
+	IP              string
+	SSID            string
+	Passphrase      string
+	Band            string // bg, a, 6ghz
+	Standard        string // 5, 6, 7
+	Channel         string
+	Freq            int
+	Width           string
 	Security        string // open, wpa2, wpa2-wpa3, wpa3
 	Hidden          bool
 	Country         string
@@ -357,7 +371,6 @@ func detectHotspotRuntime() hotspotRuntime {
 				rt.Width = curWidth
 			}
 		}
-		reCh := regexp.MustCompile(`channel\s+(\d+)\s+\((\d+)\s+MHz\)(?:,\s+width:\s+(\d+)\s+MHz)?`)
 		for _, ln := range strings.Split(iwOut, "\n") {
 			t := strings.TrimSpace(ln)
 			if strings.HasPrefix(t, "Interface ") {
@@ -372,7 +385,7 @@ func detectHotspotRuntime() hotspotRuntime {
 				curSSID = strings.TrimSpace(strings.TrimPrefix(t, "ssid "))
 			} else if strings.HasPrefix(t, "MLD with links") {
 				curMLD = true
-			} else if m := reCh.FindStringSubmatch(t); m != nil {
+			} else if m := reIwChannel.FindStringSubmatch(t); m != nil {
 				curCh = m[1]
 				curFreq, _ = strconv.Atoi(m[2])
 				if m[3] != "" {
@@ -405,8 +418,7 @@ func detectHotspotRuntime() hotspotRuntime {
 	// 3. Country code via `cmd wifi get-country-code`
 	rc, ccOut, _ := runAndroidCmd(2*time.Second, "/system/bin/cmd", "wifi", "get-country-code")
 	if rc == 0 {
-		reCC := regexp.MustCompile(`\b([A-Z]{2})\b`)
-		if m := reCC.FindStringSubmatch(ccOut); m != nil && m[1] != "00" {
+		if m := reCountryCode.FindStringSubmatch(ccOut); m != nil && m[1] != "00" {
 			rt.Country = m[1]
 		}
 	}
@@ -415,16 +427,13 @@ func detectHotspotRuntime() hotspotRuntime {
 	if !xmlCfg.Found && (rt.SSID == "" || rt.Active) {
 		rc, wOut, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "wifi")
 		if rc == 0 {
-			reSsid := regexp.MustCompile(`SoftApConfiguration:[^\n]*SSID:\s*"([^"]+)"`)
-			if m := reSsid.FindStringSubmatch(wOut); m != nil && rt.SSID == "" {
+			if m := reSoftApSsid.FindStringSubmatch(wOut); m != nil && rt.SSID == "" {
 				rt.SSID = m[1]
 			}
-			reSec := regexp.MustCompile(`SoftApConfiguration:[^\n]*SecurityType:\s*(\d+)`)
-			if m := reSec.FindStringSubmatch(wOut); m != nil {
+			if m := reSoftApSec.FindStringSubmatch(wOut); m != nil {
 				rt.Security = normalizeHotspotSecurity(m[1])
 			}
-			reHidden := regexp.MustCompile(`SoftApConfiguration:[^\n]*HiddenSSID:\s*true`)
-			if reHidden.MatchString(wOut) {
+			if reSoftApHidden.MatchString(wOut) {
 				rt.Hidden = true
 			}
 		}
@@ -547,9 +556,9 @@ func parseTetheringDumpsysOutput(out, selfMac, selfIP string, ipByMac, hostByMac
 		}
 	}
 	// 2. Secondary: parse lines containing DHCP hostname + MAC + IP
-	reMac := regexp.MustCompile(`(?i)\b((?:[0-9a-f]{2}:){5}[0-9a-f]{2})\b`)
-	reIP := regexp.MustCompile(`\b((?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3})\b`)
-	reHost := regexp.MustCompile(`(?i)(?:hostname|hostName|host)\s*[=:]\s*"?([A-Za-z0-9._-]{1,63})"?`)
+	reMac := reAnyMac
+	reIP := rePrivIPv4
+	reHost := reDhcpHost
 	for _, ln := range strings.Split(out, "\n") {
 		macs := reMac.FindAllStringSubmatch(ln, -1)
 		if len(macs) == 0 {
@@ -978,15 +987,34 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	return stations, leases
 }
 
+func defaultHotspotSSID() string {
+	raw := nonEmpty(getprop("ro.product.marketname"), getprop("ro.product.model"))
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "Android-Hotspot"
+	}
+	if len([]byte(raw)) > 32 {
+		runes := []rune(raw)
+		for len(runes) > 0 && len([]byte(string(runes))) > 32 {
+			runes = runes[:len(runes)-1]
+		}
+		raw = strings.TrimSpace(string(runes))
+	}
+	if raw == "" {
+		return "Android-Hotspot"
+	}
+	return raw
+}
+
 // syncFixedHotspotIP aligns the fixed /32 host alias on the active hotspot interface
-// with RuntimeConfig.FixedLanIP whenever hotspot is active and ListenLAN is enabled.
+// with RuntimeConfig.FixedLanIP whenever hotspot is active (independent of LuCI ListenLAN).
 func (b *BridgeServer) syncFixedHotspotIP(rt *hotspotRuntime) {
 	if rt == nil {
 		return
 	}
 	cfg := loadRuntimeConfig(b.baseDir)
 	desired := ""
-	if cfg.ListenLAN && rt.Active && rt.Iface != "" && rt.IP != "" {
+	if rt.Active && rt.Iface != "" && rt.IP != "" {
 		desired = cfg.FixedLanIP
 	}
 	activeFixed, conflict := ensureFixedHotspotIP(rt.Iface, rt.IP, desired)
@@ -1157,31 +1185,44 @@ func (b *BridgeServer) handleHotspotFixedIpSet(raw any) map[string]any {
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}
 	}
+	rt := detectHotspotRuntime()
+	conflict := ""
+	if rt.Active && rt.Iface != "" && cleanIP != "" && rt.IP != cleanIP {
+		if otherIf, clash := hasNonHotspotIPConflict(rt.Iface, cleanIP); clash {
+			conflict = fmt.Sprintf("固定 IP %s 与网卡 %s 冲突，已跳过绑定", cleanIP, otherIf)
+		}
+	}
 	cfg := loadRuntimeConfig(b.baseDir)
 	cfg.FixedLanIP = cleanIP
 	if err := saveRuntimeConfig(b.baseDir, cfg); err != nil {
 		return map[string]any{"ok": false, "error": "保存固定 IP 配置失败: " + err.Error()}
 	}
-	invalidateHotspotCache()
-	rt, _, _ := b.syncHotspotFiles()
-	// Defer uhttpd reload slightly so this HTTP/ubus response completes cleanly before rebinding listeners.
-	if b.onReload != nil {
-		cb := b.onReload
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			cb()
-		}()
+
+	// Defer /32 alias modification + optional uhttpd reload until AFTER this RPC response
+	// has been flushed back to uhttpd/LuCI so Netlink never interrupts the in-flight response.
+	expectedFixed := ""
+	if rt.Active && rt.Iface != "" && rt.IP != "" && cleanIP != "" && conflict == "" {
+		expectedFixed = cleanIP
 	}
+	go func(needReload bool) {
+		time.Sleep(400 * time.Millisecond)
+		invalidateHotspotCache()
+		_, _, _ = b.syncHotspotFiles()
+		if needReload && b.onReload != nil {
+			b.onReload()
+		}
+	}(cfg.ListenLAN && rt.Active)
+
 	lanURL := ""
-	if cfg.ListenLAN && rt.Active && rt.FixedIP != "" {
-		lanURL = fmt.Sprintf("http://%s:%d", rt.FixedIP, cfg.Port)
+	if cfg.ListenLAN && rt.Active && expectedFixed != "" {
+		lanURL = fmt.Sprintf("http://%s:%d", expectedFixed, cfg.Port)
 	}
 	return map[string]any{
 		"ok":                true,
 		"fixed_lan_ip":      cfg.FixedLanIP,
-		"fixed_ip":          emptyToNil(rt.FixedIP),
-		"fixed_ip_active":   rt.FixedIP != "",
-		"fixed_ip_conflict": emptyToNil(rt.FixedIPConflict),
+		"fixed_ip":          emptyToNil(expectedFixed),
+		"fixed_ip_active":   expectedFixed != "",
+		"fixed_ip_conflict": emptyToNil(conflict),
 		"port":              cfg.Port,
 		"lan_url":           emptyToNil(lanURL),
 		"active":            rt.Active,
@@ -1229,7 +1270,7 @@ func (b *BridgeServer) handleHotspotSet(on bool) map[string]any {
 		if rc != 0 {
 			xmlCfg := readAndroidSoftApXML()
 			saved := readJSONMap(filepath.Join(b.stateDir(), "hotspot.json"))
-			ssid := nonEmpty(xmlCfg.SSID, nonEmpty(jsonStr(saved["ssid"]), "Xiaomi-MIX-Flip2"))
+			ssid := nonEmpty(xmlCfg.SSID, nonEmpty(jsonStr(saved["ssid"]), defaultHotspotSSID()))
 			sec := nonEmpty(xmlCfg.Security, nonEmpty(jsonStr(saved["security"]), "wpa2"))
 			pass := nonEmpty(xmlCfg.Passphrase, nonEmpty(jsonStr(saved["passphrase"]), jsonStr(saved["password"])))
 			band := nonEmpty(xmlCfg.Band, nonEmpty(jsonStr(saved["band"]), "a"))
@@ -1275,7 +1316,7 @@ func (b *BridgeServer) handleHotspotConfigSet(raw any) map[string]any {
 		passProvided = true
 	}
 
-	ssid := nonEmpty(strings.TrimSpace(jsonStr(m["ssid"])), nonEmpty(jsonStr(cur["ssid"]), "Xiaomi-MIX-Flip2"))
+	ssid := nonEmpty(strings.TrimSpace(jsonStr(m["ssid"])), nonEmpty(jsonStr(cur["ssid"]), defaultHotspotSSID()))
 	if len([]byte(ssid)) > 32 {
 		return map[string]any{"ok": false, "error": "热点名称（SSID）UTF-8 编码不能超过 32 字节（约 10 个汉字）"}
 	}
@@ -1507,10 +1548,13 @@ func resolveSmsDBPath() string {
 }
 
 func formatIsoTS(sec int64) string {
-	if sec <= 0 {
-		return "1970-01-01 00:00:00+08:00"
+	loc := time.Local
+	if loc == nil {
+		loc = time.FixedZone("CST", 8*3600)
 	}
-	loc := time.FixedZone("CST", 8*3600)
+	if sec <= 0 {
+		return time.Unix(0, 0).In(loc).Format("2006-01-02 15:04:05-07:00")
+	}
 	return time.Unix(sec, 0).In(loc).Format("2006-01-02 15:04:05-07:00")
 }
 
@@ -1540,7 +1584,7 @@ func smsRowToDict(r map[string]any, slot int) map[string]any {
 	} else if readFlag == 0 {
 		status = "unread"
 	}
-	preview := strings.TrimSpace(regexp.MustCompile(`[\r\n\t]+`).ReplaceAllString(body, " "))
+	preview := strings.TrimSpace(reWhitespaceRun.ReplaceAllString(body, " "))
 	runes := []rune(preview)
 	if len(runes) > 80 {
 		preview = string(runes[:80])
@@ -1759,7 +1803,7 @@ func isBinderParcelOK(out string) bool {
 
 func (b *BridgeServer) handleSmsSend(slot int, num, text string) map[string]any {
 	num = strings.TrimSpace(num)
-	if num == "" || len(num) > 32 || !regexp.MustCompile(`^[+0-9]+$`).MatchString(num) {
+	if num == "" || len(num) > 32 || !reSmsPhone.MatchString(num) {
 		return map[string]any{"ok": false, "error": "号码格式无效（仅支持数字和可选前导 +）"}
 	}
 	if strings.TrimSpace(text) == "" || len([]rune(text)) > 670 {
@@ -2127,12 +2171,162 @@ func setProcessAffinity(pid int, mask uint64) int {
 	return applied
 }
 
+type cpuCluster struct {
+	cpus    []int
+	maxFreq int
+}
+
+type accelCoreMasks struct {
+	allMask   uint64
+	primeMask uint64
+	rpsMask   uint64
+	xpsMask   uint64
+}
+
+func parseCPUList(spec string) []int {
+	var out []int
+	seen := map[int]bool{}
+	for _, tok := range strings.FieldsFunc(spec, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' }) {
+		if tok == "" {
+			continue
+		}
+		if lo, hi, ok := strings.Cut(tok, "-"); ok {
+			a, err1 := strconv.Atoi(lo)
+			b, err2 := strconv.Atoi(hi)
+			if err1 == nil && err2 == nil && a >= 0 && b >= a && b < 64 {
+				for c := a; c <= b; c++ {
+					if !seen[c] {
+						seen[c] = true
+						out = append(out, c)
+					}
+				}
+			}
+		} else if c, err := strconv.Atoi(tok); err == nil && c >= 0 && c < 64 {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		}
+	}
+	sort.Ints(out)
+	return out
+}
+
+// computeAccelCoreMasks derives all-core, prime/big-core, RPS, and XPS CPU bitmasks
+// from detected cpufreq clusters so Qualcomm 6+2 (SM8750), 1+5+2 (SM8650), 1+4+3 (SM8550),
+// and arbitrary core counts all receive valid non-overlapping masks.
+func computeAccelCoreMasks(clusters []cpuCluster) accelCoreMasks {
+	def := accelCoreMasks{allMask: 0xff, primeMask: 0xc0, rpsMask: 0x3f, xpsMask: 0x10}
+	if len(clusters) == 0 {
+		return def
+	}
+	sorted := make([]cpuCluster, 0, len(clusters))
+	var allMask uint64
+	totalCPUs := 0
+	for _, cl := range clusters {
+		if len(cl.cpus) == 0 {
+			continue
+		}
+		cp := make([]int, len(cl.cpus))
+		copy(cp, cl.cpus)
+		sort.Ints(cp)
+		for _, c := range cp {
+			if c >= 0 && c < 64 {
+				bit := uint64(1) << uint(c)
+				if (allMask & bit) == 0 {
+					allMask |= bit
+					totalCPUs++
+				}
+			}
+		}
+		sorted = append(sorted, cpuCluster{cpus: cp, maxFreq: cl.maxFreq})
+	}
+	if allMask == 0 {
+		return def
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].maxFreq != sorted[j].maxFreq {
+			return sorted[i].maxFreq > sorted[j].maxFreq
+		}
+		return sorted[i].cpus[len(sorted[i].cpus)-1] > sorted[j].cpus[len(sorted[j].cpus)-1]
+	})
+
+	var primeMask uint64
+	primeCount := 0
+	for _, c := range sorted[0].cpus {
+		primeMask |= uint64(1) << uint(c)
+		primeCount++
+	}
+	if primeCount == 1 && totalCPUs >= 6 && len(sorted) >= 2 {
+		next := sorted[1].cpus
+		if len(next) > 0 {
+			primeMask |= uint64(1) << uint(next[len(next)-1])
+		}
+	}
+	if primeMask == 0 || primeMask == allMask {
+		if totalCPUs >= 2 {
+			primeMask = 0
+			half := totalCPUs / 2
+			idx := 0
+			for c := 0; c < 64; c++ {
+				if (allMask & (uint64(1) << uint(c))) != 0 {
+					if idx >= half {
+						primeMask |= uint64(1) << uint(c)
+					}
+					idx++
+				}
+			}
+		} else {
+			primeMask = allMask
+		}
+	}
+
+	rpsMask := allMask &^ primeMask
+	if rpsMask == 0 {
+		rpsMask = allMask
+	}
+	var xpsMask uint64
+	if (rpsMask & 0x10) != 0 {
+		xpsMask = 0x10
+	} else {
+		for c := 63; c >= 1; c-- {
+			if (rpsMask & (uint64(1) << uint(c))) != 0 {
+				xpsMask = uint64(1) << uint(c)
+				break
+			}
+		}
+		if xpsMask == 0 {
+			xpsMask = 1
+		}
+	}
+	return accelCoreMasks{
+		allMask:   allMask,
+		primeMask: primeMask,
+		rpsMask:   rpsMask,
+		xpsMask:   xpsMask,
+	}
+}
+
+func detectAccelCoreMasks() accelCoreMasks {
+	policies := readCpuPolicies()
+	clusters := make([]cpuCluster, 0, len(policies))
+	for _, p := range policies {
+		cpus := parseCPUList(jsonStr(p["cpus"]))
+		maxF := jsonInt(p["hardware_max"], jsonInt(p["max"], 0))
+		if len(cpus) > 0 {
+			clusters = append(clusters, cpuCluster{cpus: cpus, maxFreq: maxF})
+		}
+	}
+	return computeAccelCoreMasks(clusters)
+}
+
 func applyHostRpsXps(enable bool) int {
+	masks := detectAccelCoreMasks()
 	rpsVal := "0\n"
 	xpsVal := "0\n"
 	if enable {
-		rpsVal = "3f\n"
-		xpsVal = "10\n"
+		rpsVal = fmt.Sprintf("%x\n", masks.rpsMask)
+		xpsVal = fmt.Sprintf("%x\n", masks.xpsMask)
 	}
 	applied := 0
 	for _, pat := range []string{
@@ -2204,9 +2398,10 @@ func readHostRpsXpsStatus() map[string]any {
 }
 
 func applyMihomoBigCore(enable bool) int {
-	mask := uint64(0xff) // CPU0..7 default
+	masks := detectAccelCoreMasks()
+	mask := masks.allMask
 	if enable {
-		mask = uint64(0xc0) // CPU6 + CPU7 Oryon Prime cores
+		mask = masks.primeMask
 	}
 	total := 0
 	for _, pid := range detectClashMihomoPids() {
@@ -2319,6 +2514,8 @@ func (b *BridgeServer) hasActiveAccelFeatures() bool {
 }
 
 func (b *BridgeServer) syncAccelRuntime() {
+	sysMu.Lock()
+	defer sysMu.Unlock()
 	saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json"))
 	if saved == nil {
 		return
@@ -2368,6 +2565,7 @@ func (b *BridgeServer) handleAccelGet() map[string]any {
 	tablePresent := isAccelNftTablePresent()
 	flowActive := flowSupported && flowWant && !mihomo && tablePresent
 	devs := listAccelFlowDevices()
+	masks := detectAccelCoreMasks()
 
 	return map[string]any{
 		"ok":                      true,
@@ -2386,11 +2584,16 @@ func (b *BridgeServer) handleAccelGet() map[string]any {
 		"meta_present":            detectMetaModulePresent(),
 		"flow_devices":            devs,
 		"irq_rps_status":          readHostRpsXpsStatus(),
-		"irq_masks":               map[string]string{"rps": "0x3f", "xps_wlan": "0x10", "mihomo_prime": "0xc0"},
+		"irq_masks": map[string]string{
+			"rps":          fmt.Sprintf("0x%x", masks.rpsMask),
+			"xps_wlan":     fmt.Sprintf("0x%x", masks.xpsMask),
+			"mihomo_prime": fmt.Sprintf("0x%x", masks.primeMask),
+		},
 	}
 }
 
 func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
+	sysMu.Lock()
 	saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json"))
 	if saved == nil {
 		saved = map[string]any{"enabled": false, "flow_offload": false, "irq_rps": false, "mihomo_bigcore": false}
@@ -2429,6 +2632,7 @@ func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
 		saved["flow_offload"] = false
 		flowWant = false
 		if hasFlow {
+			sysMu.Unlock()
 			return map[string]any{
 				"ok":    false,
 				"error": "当前内核不支持 nftables flowtable，宿主机已由高通 IPA / eBPF 硬件通道接管",
@@ -2441,6 +2645,7 @@ func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
 		mihomoActive := len(detectClashMihomoPids()) > 0
 		if flowSupported {
 			if err := applyNftFlowtable(flowWant && !mihomoActive); err != nil && flowWant && !mihomoActive {
+				sysMu.Unlock()
 				return map[string]any{"ok": false, "error": err.Error()}
 			}
 		}
@@ -2454,6 +2659,7 @@ func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
 		bigThreads = applyMihomoBigCore(bigCore)
 	}
 	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "accel.json"), saved)
+	sysMu.Unlock()
 	res := b.handleAccelGet()
 	res["rps_applied"] = rpsApplied
 	res["mihomo_threads_bound"] = bigThreads
@@ -2469,7 +2675,7 @@ func readCpuPolicies() []map[string]any {
 		return []map[string]any{}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	rePol := regexp.MustCompile(`^policy[0-9]+$`)
+	rePol := rePolicyName
 	out := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() || !rePol.MatchString(e.Name()) {
@@ -2525,7 +2731,7 @@ func readThermalZones() []map[string]any {
 	if err != nil {
 		return []map[string]any{}
 	}
-	reZone := regexp.MustCompile(`^thermal_zone([0-9]+)$`)
+	reZone := reThermalZone
 	type zoneItem struct {
 		num  int
 		id   string
@@ -2748,7 +2954,7 @@ func readCpuCores() []map[string]any {
 	if err != nil {
 		return []map[string]any{}
 	}
-	reCpu := regexp.MustCompile(`^cpu([0-9]+)$`)
+	reCpu := reCpuDir
 	type coreItem struct {
 		id       int
 		online   bool
@@ -2859,8 +3065,7 @@ func (b *BridgeServer) handleNfcGet() map[string]any {
 	if rc != 0 {
 		return map[string]any{"ok": true, "supported": 0}
 	}
-	reState := regexp.MustCompile(`mState=([a-zA-Z_]+)`)
-	m := reState.FindStringSubmatch(out)
+	m := reNfcState.FindStringSubmatch(out)
 	if m == nil {
 		return map[string]any{"ok": true, "supported": 0}
 	}

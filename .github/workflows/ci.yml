@@ -22,9 +22,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Build module ZIP & run all checks
+      - name: Build module ZIP & run all static/unit/race checks
         run: |
-          chmod +x build_module.sh
           ./build_module.sh
 
       - name: Upload module ZIP artifact

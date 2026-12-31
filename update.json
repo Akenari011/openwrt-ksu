@@ -1,6 +1,6 @@
 {
-  "version": "v1.0.0-r11",
-  "versionCode": 10011,
-  "zipUrl": "https://github.com/Akenari011/openwrt-ksu/releases/download/v1.0.0-r11/openwrt-ksu-v1.0.0-r11.zip",
+  "version": "v1.0.0-r12",
+  "versionCode": 10012,
+  "zipUrl": "https://github.com/Akenari011/openwrt-ksu/releases/download/v1.0.0-r12/openwrt-ksu-v1.0.0-r12.zip",
   "changelog": "https://raw.githubusercontent.com/Akenari011/openwrt-ksu/main/CHANGELOG.md"
 }

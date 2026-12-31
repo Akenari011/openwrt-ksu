@@ -1,6 +1,6 @@
 {
   "luci-app-bixi-wifi": {
-    "description": "Grant access to MIX Flip 2 Wi-Fi 7 Hotspot settings",
+    "description": "Grant access to Android Wi-Fi Hotspot settings",
     "read": {
       "ubus": {
         "bixi-wifi": [

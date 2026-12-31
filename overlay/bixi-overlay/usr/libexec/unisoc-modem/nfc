@@ -1,5 +1,5 @@
 #!/bin/sh
-# bixi adapter for rpcd/unisoc-nfc -> host bixi-owrt-bridge (SN220 nfc0).
+# Android adapter for rpcd/unisoc-nfc -> host bixi-owrtd bridge (`cmd nfc`).
 # Never touches NFC firmware download or Slot B eSE.
 set -u
 BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}

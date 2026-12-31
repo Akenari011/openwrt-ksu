@@ -22,10 +22,11 @@ case "$action" in
             delete obj.ubus_rpc_session;
             print(sprintf("%J", { action: "cpu_apply", payload: obj }));
         ' 2>/dev/null) || { echo '{"ok":0,"error":"CPU 配置无效"}'; exit 1; }
-        exec "$BRIDGE_CALL" "$req" 30000
+        printf '%s' "$req" | "$BRIDGE_CALL" - 30000
+        exit $?
         ;;
     boot)
-        # Bridge daemon replays persisted CPU policy from /var/lib/bixi-owrt at startup.
+        # Bridge daemon replays persisted CPU policy from /data/adb/bixi_openwrt/state at startup.
         exec "$BRIDGE_CALL" '{"action":"cpu_get"}' 15000
         ;;
     *) exit 2 ;;

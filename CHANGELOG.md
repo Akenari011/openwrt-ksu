@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.0.0-r12
+- **彻底根治容器 `container.log` 连续 `Segmentation fault`（`ucode` `uloop.handle` UAF 崩溃）**：
+  - 查明 OpenWrt `ucode` 在 `uloop.handle` 回调栈帧内直接调用 `reader.delete()` 会触发 `uc_uloop_handle_cb` 堆释放后使用（UAF）导致 `SIGSEGV`。
+  - 新增零 `uloop` 同步客户端模块 [`bixi_bridge.uc`](overlay/bixi-overlay/usr/share/ucode/mu300/bixi_bridge.uc)（基于 `socket.poll` 与 `clock(true)` 单调时钟，严格检测 `ready[0]?.[1]` revents 位掩码规避 `openwrt/luci#8892` 超时误判），供 `bixi-bridge-call` / `bixi-sms` / `apn` / `sim-pin` 统一复用。
+  - 重构 [`bixi-modemd`](overlay/bixi-overlay/usr/libexec/bixi-modemd)：所有句柄释放延迟至 `uloop.timer(0, ...)` 下一轮事件循环执行、顶层持久化全部 `ubus`/信号/定时器引用防 GC、`signal` 在 `req.defer()` 前检查并发防重入；并修复 `bixi-sms` UTF-8 截断列错位。
+- **宿主机守护并发、零唤醒待机与竞态全修**：
+  - **热点固定 IP 零中断切换**：`handleHotspotFixedIpSet` 改为校验落盘后立即回包，400ms 后异步挂载 `/32` 并与 `reloadCh` 250ms 防抖合并，消除切 IP 瞬间断连或双重重启容器；同时解耦 `fixed_lan_ip` 与 `listen_lan`（允许仅向 SSH/代理提供固定 IP 而 LuCI 仅监听本机）。
+  - **真正 0 唤醒 Netlink 监听器**：`startNetlinkAddrWatcher` 从每 2 秒 `SO_RCVTIMEO` 轮询改为 `epoll_create1` + 唤醒管道 + trailing-edge 350ms 防抖，且遇到 `ENOBUFS` 自动恢复不断链。
+  - **并发与稳定性加固**：`BridgeServer` 增加 `closeMu` 消除并发 `Close()` 竞态、增加 32 并发连接保护并补全 `lock_get`/`cpu_apply`/`accel_set`/`euicc_*`/`sim_pin_*` 长超时白名单；`main.go` 使用 `sync.Once` 防止双信号关闭已关闭通道 panic、`container.log` 改为 `O_APPEND` 使日志轮转真正生效；`bandLocksMu` 与 `sysMu` 补全锁保护；21 处热路径正则预编译至包级变量。
+- **容器服务、短信分卡转发、KSU WebUI 与卸载全修**：
+  - 修复 `bixi-modemd` `sms_forward_slot_enabled` 仅查 `config.json` 导致 `per_sim` 分卡短信转发（`config.sim0.json`/`config.sim1.json`）失效；`sms-forward` 未启用转发时自适应降频至 30s 巡检。
+  - 修复常驻 `rpcd` 下 `dash.uc`/`rates.uc` `ubus` 连接泄漏；`bixi_system.uc` 改用 `luci.core.statvfs` 消除高频 `df -k` fork；修复 `dash.uc` `160MHz` 频宽被截断及 `history_ready` 误判；`mu300dash` `reboot`/`poweroff` 拒绝不再假返回成功；覆写清除上游最后 3 个含 `/dev/stdin` 的 ucode 文件；修正 `unisoc-euicc` ACL 读权限。
+  - 修复 KSU WebUI `bootstrap_status` 轮询永不退出（兼容 `ok`/`done` 与 `error`/`failed`）、补齐暗色输入样式与严格 RFC1918 私网 IP 校验（同步至 LuCI `bixi_wifi.js`）；`uninstall.sh` 去重防火墙清理并彻底清理固定 IP 别名与 `/data/adb/bixi_openwrt`。
+- **跨高通机型去硬编码与工程全面规范化**：
+  - 宿主机动态探测机型名/SoC/厂商透传至容器（`BIXI_HOST_MODEL`/`BIXI_HOST_SOC`），热点默认 SSID 与加速核掩码（`computeAccelCoreMasks`）按 `cpufreq` 拓扑自适应 SM8750 / SM8650 / SM8550 / 任意多核机型。
+  - `build_module.sh` 以内容 SHA-256（`assets/bin/bixi-lpac.src.sha256`）+ `--rebuild-lpac` 取代易在 CI 误触发的 `-nt` mtime 判定；新增 `gofmt`、`bash -n`、全 `$STAGE` `/dev/stdin` 与视图存在性、WebUI 内联 JS `node --check`、版本元数据一致性门禁与 `tar --owner=0 --group=0`；统一修正仓库脚本可执行位、完善跨机型说明、动态热更新命令与第三方组件许可证披露。
+
 ## v1.0.0-r11
 - **原生「热点固定主机 IP」支持（纯 Root 零侵入、不依赖 LSPosed、保留高通 IPA / BPF 硬件加速）**：
   - 新增 [`hotspot_fixed_ip.go`](cmd/bixi-owrtd/hotspot_fixed_ip.go)：检测到个人热点（`wlan2`/`ap0`/`swlan0`）开启后，自动挂载固定 `/32` 主机别名（默认 **`192.168.43.1`**，加 `noprefixroute` 且跳过与蜂窝/Wi-Fi 的冲突地址，热点关闭或守护退出自动撤除零残留）；命中内核 `table local` 规则 `0` 优先级与私网绕过，原生兼容 Box/Clash TPROXY 透明代理与 Android BPF 卸载。

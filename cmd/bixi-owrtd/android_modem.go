@@ -28,56 +28,56 @@ var (
 )
 
 type androidPhoneSnap struct {
-	Slot              int
-	SubID             int
-	SimState          string // ready, locked, absent, unknown
-	Operator          string
-	PLMN              string
-	HomePLMN          string
-	DataRoamingCfg    *bool
-	ImsRegistered     *bool
-	VoiceReg          int
-	DataReg           int
-	DataConnState     int
-	Roaming           bool
-	Tech              string // NR_SA, LTE, etc.
-	ChannelNum        int
-	BandwidthsKHz     []int
-	IsCA              bool
-	OverrideNetwork   string
-	NrRSRP            *int
-	NrRSRQ            *int
-	NrSINR            *int
-	LteRSRP           *int
-	LteRSRQ           *int
-	LteSINR           *int
-	LteRSSI           *int
-	PCI               *int
-	Carriers          []map[string]any
-	Neighbors         []map[string]any
-	Iface             string
-	IPv4              string
-	IPv6              string
-	IMEI              string
-	IMSI              string
-	ICCID             string
-	MSISDN            string
+	Slot            int
+	SubID           int
+	SimState        string // ready, locked, absent, unknown
+	Operator        string
+	PLMN            string
+	HomePLMN        string
+	DataRoamingCfg  *bool
+	ImsRegistered   *bool
+	VoiceReg        int
+	DataReg         int
+	DataConnState   int
+	Roaming         bool
+	Tech            string // NR_SA, LTE, etc.
+	ChannelNum      int
+	BandwidthsKHz   []int
+	IsCA            bool
+	OverrideNetwork string
+	NrRSRP          *int
+	NrRSRQ          *int
+	NrSINR          *int
+	LteRSRP         *int
+	LteRSRQ         *int
+	LteSINR         *int
+	LteRSSI         *int
+	PCI             *int
+	Carriers        []map[string]any
+	Neighbors       []map[string]any
+	Iface           string
+	IPv4            string
+	IPv6            string
+	IMEI            string
+	IMSI            string
+	ICCID           string
+	MSISDN          string
 }
 
 type androidModemSnap struct {
-	TS            int64
-	ActiveSlot    int
-	DataEnabled   bool
-	DataState     string
-	DataIface     string
-	DefaultIface  string
-	DataAPN       string
-	DataDNS       []string
-	RadioPowered  bool
-	Phones        [2]androidPhoneSnap
-	IMEIs         []any
-	FWModel       string
-	FWRevision    string
+	TS           int64
+	ActiveSlot   int
+	DataEnabled  bool
+	DataState    string
+	DataIface    string
+	DefaultIface string
+	DataAPN      string
+	DataDNS      []string
+	RadioPowered bool
+	Phones       [2]androidPhoneSnap
+	IMEIs        []any
+	FWModel      string
+	FWRevision   string
 }
 
 // cleanAndroidEnv removes polluted LD_LIBRARY_PATH (e.g. from MT Manager) so Android system binaries link cleanly.
@@ -323,6 +323,14 @@ var (
 	reTransportsList = regexp.MustCompile(`Transports:\s*([A-Z0-9_|]+)`)
 	reCapsList       = regexp.MustCompile(`Capabilities:\s*([A-Z0-9_&]+)`)
 	reDnsList        = regexp.MustCompile(`DnsAddresses:\s*\[\s*([^\]]*)\]`)
+	reConnIfAny      = regexp.MustCompile(`InterfaceName:\s*([A-Za-z0-9_.-]+)`)
+	reConnApn        = regexp.MustCompile(`(?i)(?:ExtraInfo|extra):\s*"?([A-Za-z0-9._-]+)"?`)
+	reImei15Digits   = regexp.MustCompile(`\b(\d{15})\b`)
+	reCarrierRowID   = regexp.MustCompile(`_id=(\d+)`)
+	reCarrierApn     = regexp.MustCompile(`apn=([^,\s]+)`)
+	rePlmnDigits     = regexp.MustCompile(`^\d{5,6}$`)
+	reCarrierUriRow  = regexp.MustCompile(`/carriers/(\d+)`)
+	bandLocksMu      sync.Mutex
 )
 
 // extractBalancedBlocks extracts all balanced "{...}" blocks prefixed by marker (handles nested braces).
@@ -881,8 +889,8 @@ func parseConnectivityRoutesFull(out string, rmnets []rmnetInfo) (cellIface, ipv
 		byName[r.Name] = r
 	}
 
-	reIfAny := regexp.MustCompile(`InterfaceName:\s*([A-Za-z0-9_.-]+)`)
-	reApn := regexp.MustCompile(`(?i)(?:ExtraInfo|extra):\s*"?([A-Za-z0-9._-]+)"?`)
+	reIfAny := reConnIfAny
+	reApn := reConnApn
 
 	type cellCand struct {
 		rm    rmnetInfo
@@ -1790,7 +1798,7 @@ func readAndroidIMEIs() [2]string {
 	if out[0] == "" || out[1] == "" {
 		rc, txt, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "iphonesubinfo")
 		if rc == 0 {
-			re15 := regexp.MustCompile(`\b(\d{15})\b`)
+			re15 := reImei15Digits
 			seen := map[string]bool{}
 			if out[0] != "" {
 				seen[out[0]] = true
@@ -2370,7 +2378,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 			"apn": emptyToNil(s.DataAPN),
 		},
 		"firmware": map[string]any{
-			"manufacturer": "Qualcomm / Xiaomi",
+			"manufacturer": detectFirmwareManufacturer(),
 			"model":        s.FWModel,
 			"revision":     s.FWRevision,
 			"sw_version":   s.FWRevision,
@@ -2759,11 +2767,22 @@ func (b *BridgeServer) handleRoamingSet(slot int, on bool) map[string]any {
 	return b.handleRoamingGet(slot)
 }
 
+func detectFirmwareManufacturer() string {
+	mfg := strings.TrimSpace(getprop("ro.product.manufacturer"))
+	if mfg == "" {
+		return "Qualcomm"
+	}
+	if strings.EqualFold(mfg, "Qualcomm") {
+		return "Qualcomm"
+	}
+	return "Qualcomm / " + mfg
+}
+
 func (b *BridgeServer) bandLocksPath() string {
 	return filepath.Join(b.stateDir(), "band-locks.json")
 }
 
-func (b *BridgeServer) loadBandLockEntry(slot int) map[string]any {
+func (b *BridgeServer) loadBandLockEntryLocked(slot int) map[string]any {
 	def := map[string]any{"auto_apply": true, "mode": "", "endc": "", "lte": "", "nr": ""}
 	raw := readJSONMap(b.bandLocksPath())
 	if raw == nil {
@@ -2788,7 +2807,15 @@ func (b *BridgeServer) loadBandLockEntry(slot int) map[string]any {
 	return def
 }
 
+func (b *BridgeServer) loadBandLockEntry(slot int) map[string]any {
+	bandLocksMu.Lock()
+	defer bandLocksMu.Unlock()
+	return b.loadBandLockEntryLocked(slot)
+}
+
 func (b *BridgeServer) saveBandLockEntry(slot int, patch map[string]any) error {
+	bandLocksMu.Lock()
+	defer bandLocksMu.Unlock()
 	raw := readJSONMap(b.bandLocksPath())
 	if raw == nil {
 		raw = map[string]any{"version": 1, "slots": map[string]any{}}
@@ -2797,7 +2824,7 @@ func (b *BridgeServer) saveBandLockEntry(slot int, patch map[string]any) error {
 	if slots == nil {
 		slots = map[string]any{}
 	}
-	cur := b.loadBandLockEntry(slot)
+	cur := b.loadBandLockEntryLocked(slot)
 	for k, v := range patch {
 		cur[k] = v
 	}
@@ -3093,7 +3120,7 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 	}
 
 	if k == "volte" || k == "vonr" {
-		return map[string]any{"ok": false, "error": "原厂 HyperOS 请在系统 SIM 卡设置中开关 VoLTE/VoNR"}
+		return map[string]any{"ok": false, "error": "请在 Android 系统 SIM 卡设置中开关 VoLTE/VoNR"}
 	}
 
 	// Always read hardware caps when touching LTE/NR/reset so PreferExtL & default lists match X80 accurately.
@@ -3432,8 +3459,8 @@ func queryPreferredApnID(subID int) (int, string) {
 	if rc != 0 || strings.Contains(out, "No result found") {
 		return 0, ""
 	}
-	reID := regexp.MustCompile(`_id=(\d+)`)
-	reApn := regexp.MustCompile(`apn=([^,\s]+)`)
+	reID := reCarrierRowID
+	reApn := reCarrierApn
 	id := 0
 	apn := ""
 	if m := reID.FindStringSubmatch(out); m != nil {
@@ -3456,11 +3483,10 @@ func parseAndroidRowID(idStr string) (int, bool) {
 }
 
 func simHomePLMN(p androidPhoneSnap) string {
-	rePlmn := regexp.MustCompile(`^\d{5,6}$`)
-	if s := strings.TrimSpace(p.HomePLMN); rePlmn.MatchString(s) {
+	if s := strings.TrimSpace(p.HomePLMN); rePlmnDigits.MatchString(s) {
 		return s
 	}
-	if s := strings.TrimSpace(p.PLMN); rePlmn.MatchString(s) {
+	if s := strings.TrimSpace(p.PLMN); rePlmnDigits.MatchString(s) {
 		return s
 	}
 	return ""
@@ -3637,7 +3663,7 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 				"--bind", "user_edited:i:1",
 			}
 			rcIns, outIns, errIns := runAndroidCmd(8*time.Second, "/system/bin/content", args...)
-			reRow := regexp.MustCompile(`/carriers/(\d+)`)
+			reRow := reCarrierUriRow
 			m := reRow.FindStringSubmatch(outIns)
 			if rcIns != 0 || m == nil {
 				return map[string]any{"ok": 0, "error": lastLine(errIns+"\n"+outIns, "创建预设 APN 失败")}
@@ -3692,7 +3718,7 @@ func (b *BridgeServer) handleApnSet(req map[string]any) map[string]any {
 		// Only activate immediately when caller explicitly passes apply=true (matches UI promise: save edits list only).
 		applyNow, hasApply := parseBoolArg(req["apply"])
 		if hasApply && applyNow {
-			reRow := regexp.MustCompile(`/carriers/(\d+)`)
+			reRow := reCarrierUriRow
 			if m := reRow.FindStringSubmatch(out); m != nil {
 				_, _, _ = runAndroidCmd(6*time.Second, "/system/bin/content", "insert", "--uri", prefURI, "--bind", "apn_id:l:"+m[1])
 			}

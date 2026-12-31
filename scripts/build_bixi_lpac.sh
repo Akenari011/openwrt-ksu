@@ -25,7 +25,8 @@ command -v cmake >/dev/null 2>&1 || { echo "[!] Missing cmake" >&2; exit 1; }
 WORK_DIR="$(mktemp -d /tmp/bixi-lpac-build.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-TARBALL="/tmp/lpac-build/lpac-${LPAC_VER}.tar.gz"
+LPAC_CACHE_DIR="${LPAC_CACHE_DIR:-${TMPDIR:-/tmp}/lpac-cache}"
+TARBALL="${LPAC_CACHE_DIR}/lpac-${LPAC_VER}.tar.gz"
 if [ ! -f "$TARBALL" ] || [ "$(sha256sum "$TARBALL" | awk '{print $1}')" != "$LPAC_SHA256" ]; then
     TARBALL="${WORK_DIR}/lpac-${LPAC_VER}.tar.gz"
     echo "[*] Downloading lpac v${LPAC_VER}..."

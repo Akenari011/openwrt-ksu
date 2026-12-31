@@ -65,8 +65,7 @@
         ],
         "unisoc-euicc": [
           "status",
-          "job_status",
-          "job_current"
+          "current"
         ]
       },
       "uci": {

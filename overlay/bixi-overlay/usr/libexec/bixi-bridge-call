@@ -5,10 +5,8 @@
 'use strict';
 
 import * as fs from 'fs';
-import * as socket from 'socket';
-import * as uloop from 'uloop';
+import { call_raw } from '/usr/share/ucode/mu300/bixi_bridge.uc';
 
-const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
 const MAX_RESP_BYTES = 524288;
 
 let raw_req = ARGV[0];
@@ -31,72 +29,15 @@ try {
 let timeout_ms = ARGV[1] ? int(ARGV[1]) : 25000;
 if (!timeout_ms || timeout_ms < 500) timeout_ms = 25000;
 
-let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, min(timeout_ms, 2000));
-if (!peer) {
-    print('{"ok":false,"error":"bridge socket unavailable"}\n');
+let res = call_raw(parsed_req, timeout_ms, MAX_RESP_BYTES);
+if (!res.ok) {
+    print(sprintf('%J\n', { ok: false, error: res.error }));
     exit(1);
 }
 
-let wire = sprintf('%J\n', parsed_req);
-if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
-    peer.close();
-    print('{"ok":false,"error":"bridge send failed"}\n');
-    exit(1);
-}
-
-let buf = '';
-let timed_out = false;
-let reader = null;
-let timer = null;
-
-uloop.init();
-function stop_wait() {
-    if (timer) { timer.cancel(); timer = null; }
-    if (reader) { reader.delete(); reader = null; }
-    uloop.end();
-}
-timer = uloop.timer(timeout_ms, () => {
-    timed_out = true;
-    stop_wait();
-});
-reader = uloop.handle(peer, () => {
-    let chunk = peer.recv(16384, socket.MSG_DONTWAIT);
-    if (chunk == null || !length(chunk)) {
-        stop_wait();
-        return;
-    }
-    buf += chunk;
-    if (length(buf) >= MAX_RESP_BYTES) {
-        stop_wait();
-        return;
-    }
-    let nl = index(buf, '\n');
-    if (nl >= 0) {
-        buf = substr(buf, 0, nl);
-        stop_wait();
-    }
-}, uloop.ULOOP_READ);
-if (reader) {
-    uloop.run();
-} else {
-    stop_wait();
-}
-peer.close();
-
-if (timed_out) {
-    print('{"ok":false,"error":"bridge request timed out"}\n');
-    exit(1);
-}
-
-buf = trim(buf);
-if (!length(buf)) {
-    print('{"ok":false,"error":"empty bridge response"}\n');
-    exit(1);
-}
-
-print(buf + '\n');
+print(res.raw + '\n');
 try {
-    let resp = json(buf);
+    let resp = json(res.raw);
     exit(resp && resp.ok ? 0 : 1);
 } catch (e) {
     exit(1);
