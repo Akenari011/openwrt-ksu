@@ -28,16 +28,18 @@ const (
 )
 
 type RuntimeConfig struct {
-	Port      int  `json:"port"`
-	ListenLAN bool `json:"listen_lan"`
-	AutoStart bool `json:"auto_start"`
+	Port       int    `json:"port"`
+	ListenLAN  bool   `json:"listen_lan"`
+	AutoStart  bool   `json:"auto_start"`
+	FixedLanIP string `json:"fixed_lan_ip"`
 }
 
 func defaultRuntimeConfig() RuntimeConfig {
 	return RuntimeConfig{
-		Port:      defaultPort,
-		ListenLAN: true,
-		AutoStart: true,
+		Port:       defaultPort,
+		ListenLAN:  true,
+		AutoStart:  true,
+		FixedLanIP: defaultFixedLanIP,
 	}
 }
 
@@ -52,6 +54,11 @@ func loadRuntimeConfig(baseDir string) RuntimeConfig {
 	if cfg.Port < 1024 || cfg.Port > 65535 {
 		cfg.Port = defaultPort
 	}
+	if cleanIP, err := validateFixedLanIP(cfg.FixedLanIP); err == nil {
+		cfg.FixedLanIP = cleanIP
+	} else {
+		cfg.FixedLanIP = defaultFixedLanIP
+	}
 	return cfg
 }
 
@@ -59,6 +66,11 @@ func saveRuntimeConfig(baseDir string, cfg RuntimeConfig) error {
 	if cfg.Port < 1024 || cfg.Port > 65535 {
 		return fmt.Errorf("port must be in 1024..65535")
 	}
+	cleanIP, err := validateFixedLanIP(cfg.FixedLanIP)
+	if err != nil {
+		return err
+	}
+	cfg.FixedLanIP = cleanIP
 	return writeJSONAtomic(filepath.Join(baseDir, "state", "config.json"), cfg)
 }
 
@@ -211,14 +223,15 @@ func updateModulePropDesc(status string) {
 }
 
 type daemonSupervisor struct {
-	baseDir  string
-	bridge   *BridgeServer
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	curLanIP string
-	curPort  int
-	stopping bool
-	reloadCh chan struct{}
+	baseDir    string
+	bridge     *BridgeServer
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	curLanIP   string
+	curFixedIP string
+	curPort    int
+	stopping   bool
+	reloadCh   chan struct{}
 }
 
 // detachPidFromAppCgroup moves a daemon or container PID out of any caller App's
@@ -292,15 +305,26 @@ func (d *daemonSupervisor) run() int {
 	}
 	defer cleanupPid()
 
+	d.reloadCh = make(chan struct{}, 4)
 	d.bridge = NewBridgeServer(d.baseDir)
+	d.bridge.onReload = func() {
+		select {
+		case d.reloadCh <- struct{}{}:
+		default:
+		}
+	}
 	if err := d.bridge.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "bixi-owrtd: bridge start failed: %v\n", err)
 		return 1
 	}
 	defer d.bridge.Close()
+	defer cleanupFixedHotspotIP()
 
 	d.bridge.replayPersistedHostState()
-	d.reloadCh = make(chan struct{}, 4)
+
+	stopWatchCh := make(chan struct{})
+	netlinkCh := make(chan struct{}, 2)
+	startNetlinkAddrWatcher(stopWatchCh, netlinkCh)
 
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
@@ -314,12 +338,14 @@ func (d *daemonSupervisor) run() int {
 				}
 				continue
 			}
+			close(stopWatchCh)
 			d.mu.Lock()
 			d.stopping = true
 			if d.cmd != nil && d.cmd.Process != nil {
 				killProcessGroup(d.cmd.Process.Pid, 4*time.Second)
 			}
 			d.mu.Unlock()
+			cleanupFixedHotspotIP()
 			_ = os.Remove(containerPidPath)
 			updateModulePropDesc("Stopped")
 			d.bridge.Close()
@@ -332,13 +358,22 @@ func (d *daemonSupervisor) run() int {
 
 	rootfs := filepath.Join(d.baseDir, "rootfs")
 
-	// Adaptive power-saving background watcher:
+	// Event-driven (AF_NETLINK <1s) + adaptive low-power background watcher:
 	// 12s when hotspot or active host accel is running; 30s when idle to minimize standby wakeups.
 	go func() {
 		interval := 12 * time.Second
 		timer := time.NewTimer(interval)
 		defer timer.Stop()
-		for range timer.C {
+		for {
+			fromNetlink := false
+			select {
+			case <-stopWatchCh:
+				return
+			case <-netlinkCh:
+				fromNetlink = true
+				invalidateHotspotCache()
+			case <-timer.C:
+			}
 			d.mu.Lock()
 			stopping := d.stopping
 			d.mu.Unlock()
@@ -346,25 +381,35 @@ func (d *daemonSupervisor) run() int {
 				return
 			}
 			if !isRootfsInstalled(rootfs) {
-				timer.Reset(30 * time.Second)
+				if !fromNetlink {
+					timer.Reset(30 * time.Second)
+				}
 				continue
 			}
-			syncResolvConf(rootfs)
+			if !fromNetlink {
+				syncResolvConf(rootfs)
+			}
 			hasAccel := d.bridge.hasActiveAccelFeatures()
-			if hasAccel {
+			if !fromNetlink && hasAccel {
 				d.bridge.syncAccelRuntime()
 			}
 			rt, _, _ := d.bridge.syncHotspotFiles()
-			if rt.Active {
+			if !fromNetlink && rt.Active {
 				d.bridge.tickHotspotIdle()
 			}
 			cfg := loadRuntimeConfig(d.baseDir)
 			wantIP := ""
-			if cfg.ListenLAN && rt.Active && rt.IP != "" {
-				wantIP = rt.IP
+			wantFixed := ""
+			if cfg.ListenLAN && rt.Active {
+				if rt.IP != "" {
+					wantIP = rt.IP
+				}
+				if rt.FixedIP != "" {
+					wantFixed = rt.FixedIP
+				}
 			}
 			d.mu.Lock()
-			changed := (d.cmd != nil && (wantIP != d.curLanIP || cfg.Port != d.curPort))
+			changed := (d.cmd != nil && (wantIP != d.curLanIP || wantFixed != d.curFixedIP || cfg.Port != d.curPort))
 			d.mu.Unlock()
 			if changed {
 				select {
@@ -372,12 +417,14 @@ func (d *daemonSupervisor) run() int {
 				default:
 				}
 			}
-			if rt.Active || hasAccel {
-				interval = 12 * time.Second
-			} else {
-				interval = 30 * time.Second
+			if !fromNetlink {
+				if rt.Active || hasAccel {
+					interval = 12 * time.Second
+				} else {
+					interval = 30 * time.Second
+				}
+				timer.Reset(interval)
 			}
-			timer.Reset(interval)
 		}
 	}()
 
@@ -400,15 +447,23 @@ func (d *daemonSupervisor) run() int {
 		}
 
 		cfg := loadRuntimeConfig(d.baseDir)
+		invalidateHotspotCache()
 		rt, _, _ := d.bridge.syncHotspotFiles()
 		lanIP := ""
-		if cfg.ListenLAN && rt.Active && rt.IP != "" {
-			lanIP = rt.IP
+		fixedIP := ""
+		if cfg.ListenLAN && rt.Active {
+			if rt.IP != "" {
+				lanIP = rt.IP
+			}
+			if rt.FixedIP != "" {
+				fixedIP = rt.FixedIP
+			}
 		}
 		extraEnv := []string{
 			fmt.Sprintf("BIXI_OWRT_PORT=%d", cfg.Port),
-			"BIXI_OWRT_LISTEN_LAN=" + boolTo01(cfg.ListenLAN && lanIP != ""),
+			"BIXI_OWRT_LISTEN_LAN=" + boolTo01(cfg.ListenLAN && (lanIP != "" || fixedIP != "")),
 			"BIXI_OWRT_LAN_IP=" + lanIP,
+			"BIXI_OWRT_FIXED_IP=" + fixedIP,
 		}
 		logPath := filepath.Join(runDir, "container.log")
 		rotateLogIfLarge(logPath, maxDaemonLogSize)
@@ -436,12 +491,14 @@ func (d *daemonSupervisor) run() int {
 		d.mu.Lock()
 		d.cmd = cmd
 		d.curLanIP = lanIP
+		d.curFixedIP = fixedIP
 		d.curPort = cfg.Port
 		d.mu.Unlock()
 
 		_ = os.WriteFile(containerPidPath, []byte(strconv.Itoa(cmd.Process.Pid)+"\n"), 0o644)
-		if lanIP != "" {
-			updateModulePropDesc(fmt.Sprintf("Running :%d | LAN %s:%d", cfg.Port, lanIP, cfg.Port))
+		displayLanIP := nonEmpty(fixedIP, lanIP)
+		if displayLanIP != "" {
+			updateModulePropDesc(fmt.Sprintf("Running :%d | LAN %s:%d", cfg.Port, displayLanIP, cfg.Port))
 		} else {
 			updateModulePropDesc(fmt.Sprintf("Running 127.0.0.1:%d | LAN %s", cfg.Port, onOff(cfg.ListenLAN)))
 		}
@@ -521,9 +578,25 @@ func buildStatusObj(baseDir string) map[string]any {
 		sockReady = true
 	}
 	rt := detectHotspotRuntime()
+	hsStatus := readJSONMap(filepath.Join(runDir, "hotspot", "status.json"))
+	fixedActive := cfg.ListenLAN && rt.Active && cfg.FixedLanIP != "" && ifaceHasIPv4(rt.Iface, cfg.FixedLanIP)
+	fixedConflict := ""
+	if hsStatus != nil {
+		fixedConflict = jsonStr(hsStatus["fixed_ip_conflict"])
+	}
+	dynURL := ""
+	fixedURL := ""
 	lanURL := ""
-	if cfg.ListenLAN && rt.Active && rt.IP != "" {
-		lanURL = fmt.Sprintf("http://%s:%d", rt.IP, cfg.Port)
+	if cfg.ListenLAN && rt.Active {
+		if rt.IP != "" {
+			dynURL = fmt.Sprintf("http://%s:%d", rt.IP, cfg.Port)
+		}
+		if fixedActive {
+			fixedURL = fmt.Sprintf("http://%s:%d", cfg.FixedLanIP, cfg.Port)
+			lanURL = fixedURL
+		} else {
+			lanURL = dynURL
+		}
 	}
 	return map[string]any{
 		"ok":                  true,
@@ -539,6 +612,11 @@ func buildStatusObj(baseDir string) map[string]any {
 		"port":                cfg.Port,
 		"listen_lan":          cfg.ListenLAN,
 		"auto_start":          cfg.AutoStart,
+		"fixed_lan_ip":        cfg.FixedLanIP,
+		"fixed_lan_active":    fixedActive,
+		"fixed_lan_url":       fixedURL,
+		"fixed_lan_conflict":  fixedConflict,
+		"dynamic_lan_url":     dynURL,
 		"local_url":           fmt.Sprintf("http://127.0.0.1:%d", cfg.Port),
 		"lan_url":             lanURL,
 		"hotspot_active":      rt.Active,
@@ -729,9 +807,16 @@ func main() {
 		fmt.Printf("Container : running=%v pid=%v\n", st["container_running"], st["container_pid"])
 		fmt.Printf("Local URL : %s\n", st["local_url"])
 		if lu := jsonStr(st["lan_url"]); lu != "" {
-			fmt.Printf("LAN URL   : %s (iface=%s)\n", lu, st["hotspot_iface"])
+			extra := fmt.Sprintf("iface=%s", st["hotspot_iface"])
+			if st["fixed_lan_active"] == true {
+				extra += ", fixed"
+				if du := jsonStr(st["dynamic_lan_url"]); du != "" && du != lu {
+					extra += ", dyn=" + du
+				}
+			}
+			fmt.Printf("LAN URL   : %s (%s)\n", lu, extra)
 		} else {
-			fmt.Printf("LAN URL   : inactive (listen_lan=%v, hotspot_active=%v)\n", st["listen_lan"], st["hotspot_active"])
+			fmt.Printf("LAN URL   : inactive (listen_lan=%v, fixed_ip=%q, hotspot_active=%v)\n", st["listen_lan"], st["fixed_lan_ip"], st["hotspot_active"])
 		}
 	case "qmi-probe":
 		b := NewBridgeServer(*baseDir)
@@ -778,7 +863,14 @@ func main() {
 		port := fs.Int("port", -1, "HTTP listen port")
 		lan := fs.String("listen-lan", "", "Listen on hotspot LAN IP (0 or 1)")
 		auto := fs.String("auto-start", "", "Auto start on boot (0 or 1)")
+		fixedIP := fs.String("fixed-ip", "", "Fixed hotspot host IPv4 (e.g. 192.168.43.1, or 'off' to disable)")
 		_ = fs.Parse(rest)
+		fixedSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "fixed-ip" {
+				fixedSet = true
+			}
+		})
 		cfg := loadRuntimeConfig(*baseDir)
 		if *port > 0 {
 			cfg.Port = *port
@@ -788,6 +880,14 @@ func main() {
 		}
 		if *auto != "" {
 			cfg.AutoStart = (*auto == "1" || strings.EqualFold(*auto, "true"))
+		}
+		if fixedSet {
+			cleanIP, err := validateFixedLanIP(*fixedIP)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "config-set error: %v\n", err)
+				os.Exit(1)
+			}
+			cfg.FixedLanIP = cleanIP
 		}
 		if err := saveRuntimeConfig(*baseDir, cfg); err != nil {
 			fmt.Fprintf(os.Stderr, "config-set error: %v\n", err)

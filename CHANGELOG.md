@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-r11
+- **原生「热点固定主机 IP」支持（纯 Root 零侵入、不依赖 LSPosed、保留高通 IPA / BPF 硬件加速）**：
+  - 新增 [`hotspot_fixed_ip.go`](cmd/bixi-owrtd/hotspot_fixed_ip.go)：检测到个人热点（`wlan2`/`ap0`/`swlan0`）开启后，自动挂载固定 `/32` 主机别名（默认 **`192.168.43.1`**，加 `noprefixroute` 且跳过与蜂窝/Wi-Fi 的冲突地址，热点关闭或守护退出自动撤除零残留）；命中内核 `table local` 规则 `0` 优先级与私网绕过，原生兼容 Box/Clash TPROXY 透明代理与 Android BPF 卸载。
+  - 新增零待机功耗 **`AF_NETLINK` (`NETLINK_ROUTE`) 事件监听器**：热点开关与地址变化在 **< 1 秒** 内即时触发挂载并同步让 `uhttpd` 同时监听 `127.0.0.1:<port>`、固定 IP（如 `192.168.43.1:8080`）及原厂动态网关 IP；连接热点的设备访问 OpenWrt 后台、SSH 与代理端口从此永不漂移。
+  - **三端同步配置**：KSU/SukiSU 模块 WebUI、OpenWrt LuCI「Wi-Fi 热点」页及 `bixi-owrtd config-set --fixed-ip <ip|off>` 均支持一键切换常用预设（`192.168.43.1` / `10.42.0.1` / `192.168.8.1` / 关闭）或自定义 RFC1918 私网 IP，修改即时生效且**无需重启 Wi-Fi 热点**。
+  - **Wi-Fi 7 (802.11be MLD) 状态准确识别**：`detectHotspotRuntime` 新增 `MLD with links:` 检测，5 GHz Wi-Fi 7 热点不再显示为 Wi-Fi 6，与 `hyperos-wifi7-hotspot` 完美联动。
+
 ## v1.0.0-r10
 - **彻底修复解锁小区/切换频段锁后整机无小区、显示 `无应答 / bridge request timed out` 的致命死锁**：
   - **根因**：`handleLockSet` 在持有不可重入互斥锁 `qmiOpMu` 时（`defer` 释放前）调用了 `invalidateModemCache()`，而 `invalidateModemCache()` 内部再次获取 `qmiOpMu.Lock()`，触发 100% 必现的 Go 自死锁（包括手动锁频/解锁小区和开机自动重放频段锁），永久堵死后续所有 `qmi_status` / `lock_get` / `lock_set` 请求。

@@ -16,7 +16,8 @@
         "bixi-wifi": [
           "set",
           "kick",
-          "idle_set"
+          "idle_set",
+          "fixed_ip_set"
         ]
       }
     }

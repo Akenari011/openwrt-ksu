@@ -1139,6 +1139,71 @@ func TestInvalidateModemCacheNeverDeadlocksUnderQmiOpMu(t *testing.T) {
 	}
 }
 
+func TestFixedHotspotIPValidationAndConfigCompat(t *testing.T) {
+	// Valid private RFC1918 host IPs and disable keywords
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"192.168.43.1", "192.168.43.1"},
+		{" 10.42.0.1 ", "10.42.0.1"},
+		{"172.16.8.1", "172.16.8.1"},
+		{"172.31.254.254", "172.31.254.254"},
+		{"", ""},
+		{"off", ""},
+		{"none", ""},
+		{"0", ""},
+	} {
+		got, err := validateFixedLanIP(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("validateFixedLanIP(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+
+	// Reject public, loopback, link-local, network (.0), broadcast (.255), IPv6, and garbage
+	for _, bad := range []string{
+		"8.8.8.8", "127.0.0.1", "169.254.1.1", "172.15.0.1", "172.32.0.1",
+		"192.168.43.0", "192.168.43.255", "10.0.0.0", "fe80::1", "192.168.43.1;rm -rf /",
+	} {
+		if got, err := validateFixedLanIP(bad); err == nil {
+			t.Fatalf("expected validateFixedLanIP(%q) to fail, got %q", bad, got)
+		}
+	}
+
+	// Legacy config.json without fixed_lan_ip must automatically default to 192.168.43.1
+	tmp := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmp, "state"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmp, "state", "config.json"), []byte(`{"port":8080,"listen_lan":true,"auto_start":true}`), 0o644)
+	cfg := loadRuntimeConfig(tmp)
+	if cfg.FixedLanIP != defaultFixedLanIP {
+		t.Fatalf("expected legacy config to default FixedLanIP=%s, got %q", defaultFixedLanIP, cfg.FixedLanIP)
+	}
+
+	// Explicit empty fixed_lan_ip must persist disabled state across reload
+	cfg.FixedLanIP = ""
+	if err := saveRuntimeConfig(tmp, cfg); err != nil {
+		t.Fatalf("saveRuntimeConfig failed: %v", err)
+	}
+	cfg2 := loadRuntimeConfig(tmp)
+	if cfg2.FixedLanIP != "" {
+		t.Fatalf("expected disabled FixedLanIP to persist as empty, got %q", cfg2.FixedLanIP)
+	}
+
+	// Bridge RPC hotspot_fixed_ip_set rejects invalid and persists valid IP
+	b := NewBridgeServer(tmp)
+	badRes := b.handleHotspotFixedIpSet("8.8.8.8")
+	if badRes["ok"] != false {
+		t.Fatalf("expected invalid public IP rejected: %+v", badRes)
+	}
+	okRes := b.handleHotspotFixedIpSet("10.42.0.1")
+	if okRes["ok"] != true || okRes["fixed_lan_ip"] != "10.42.0.1" {
+		t.Fatalf("expected valid fixed IP saved: %+v", okRes)
+	}
+	if loadRuntimeConfig(tmp).FixedLanIP != "10.42.0.1" {
+		t.Fatalf("expected persisted fixed_lan_ip=10.42.0.1")
+	}
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a

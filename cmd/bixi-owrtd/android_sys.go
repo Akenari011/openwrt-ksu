@@ -243,9 +243,11 @@ type hotspotRuntime struct {
 	Channel    string
 	Freq       int
 	Width      string
-	Security   string // open, wpa2, wpa2-wpa3, wpa3
-	Hidden     bool
-	Country    string
+	Security        string // open, wpa2, wpa2-wpa3, wpa3
+	Hidden          bool
+	Country         string
+	FixedIP         string // active fixed /32 alias bound on hotspot iface (if enabled)
+	FixedIPConflict string // non-empty if fixed IP skipped due to conflict/error
 }
 
 func invalidateHotspotCache() {
@@ -307,6 +309,7 @@ func detectHotspotRuntime() hotspotRuntime {
 	if rc == 0 {
 		var curIf, curType, curSSID, curCh, curWidth string
 		var curFreq int
+		var curMLD bool
 		flush := func() {
 			if curIf == "" {
 				return
@@ -334,11 +337,21 @@ func detectHotspotRuntime() hotspotRuntime {
 					rt.Standard = "7"
 				case curFreq >= 4900:
 					rt.Band = "a"
-					rt.Standard = "6"
+					if curMLD {
+						rt.Standard = "7"
+					} else {
+						rt.Standard = "6"
+					}
 				default:
 					rt.Band = "bg"
-					rt.Standard = "6"
+					if curMLD {
+						rt.Standard = "7"
+					} else {
+						rt.Standard = "6"
+					}
 				}
+			} else if curMLD {
+				rt.Standard = "7"
 			}
 			if curWidth != "" {
 				rt.Width = curWidth
@@ -352,10 +365,13 @@ func detectHotspotRuntime() hotspotRuntime {
 				curIf = strings.TrimSpace(strings.TrimPrefix(t, "Interface "))
 				curType, curSSID, curCh, curWidth = "", "", "", ""
 				curFreq = 0
+				curMLD = false
 			} else if strings.HasPrefix(t, "type ") {
 				curType = strings.TrimSpace(strings.TrimPrefix(t, "type "))
 			} else if strings.HasPrefix(t, "ssid ") {
 				curSSID = strings.TrimSpace(strings.TrimPrefix(t, "ssid "))
+			} else if strings.HasPrefix(t, "MLD with links") {
+				curMLD = true
 			} else if m := reCh.FindStringSubmatch(t); m != nil {
 				curCh = m[1]
 				curFreq, _ = strconv.Atoi(m[2])
@@ -421,6 +437,8 @@ func detectHotspotRuntime() hotspotRuntime {
 	return rt
 }
 
+// ifacePrivateIPv4 returns the primary private IPv4 address of an UP interface,
+// strictly preferring subnet addresses (prefix < /32) over /32 fixed host aliases.
 func ifacePrivateIPv4(name string) string {
 	ifc, err := net.InterfaceByName(name)
 	if err != nil || (ifc.Flags&net.FlagUp) == 0 {
@@ -430,6 +448,7 @@ func ifacePrivateIPv4(name string) string {
 	if err != nil {
 		return ""
 	}
+	fallback32 := ""
 	for _, a := range addrs {
 		ipNet, ok := a.(*net.IPNet)
 		if !ok {
@@ -440,10 +459,17 @@ func ifacePrivateIPv4(name string) string {
 			continue
 		}
 		if ip4[0] == 10 || (ip4[0] == 192 && ip4[1] == 168) || (ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) {
+			ones, bits := ipNet.Mask.Size()
+			if bits == 32 && ones == 32 {
+				if fallback32 == "" {
+					fallback32 = ip4.String()
+				}
+				continue
+			}
 			return ip4.String()
 		}
 	}
-	return ""
+	return fallback32
 }
 
 func parseBitrateMbps(v string) (float64, bool) {
@@ -775,6 +801,21 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	}
 	// Fallback 1c: Android Tethering & NetworkStack DhcpServer leases (supplies IP + DHCP hostnames)
 	readTetheringDumpsysLeases(selfMac, selfIP, ipByMac, hostByMac)
+	// Ensure neither primary IP nor fixed /32 alias is ever reported as a connected client IP
+	selfIPSet := map[string]bool{}
+	for _, sip := range ifaceAllPrivateIPv4s(iface) {
+		selfIPSet[sip] = true
+	}
+	for mac, ip := range ipByMac {
+		if selfIPSet[ip] {
+			delete(ipByMac, mac)
+		}
+	}
+	for mac, ip := range reachableByMac {
+		if selfIPSet[ip] {
+			delete(reachableByMac, mac)
+		}
+	}
 
 	// 2. Read `iw dev <iface> station dump` as the authoritative list of currently associated clients.
 	stations := []map[string]any{}
@@ -937,29 +978,50 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	return stations, leases
 }
 
+// syncFixedHotspotIP aligns the fixed /32 host alias on the active hotspot interface
+// with RuntimeConfig.FixedLanIP whenever hotspot is active and ListenLAN is enabled.
+func (b *BridgeServer) syncFixedHotspotIP(rt *hotspotRuntime) {
+	if rt == nil {
+		return
+	}
+	cfg := loadRuntimeConfig(b.baseDir)
+	desired := ""
+	if cfg.ListenLAN && rt.Active && rt.Iface != "" && rt.IP != "" {
+		desired = cfg.FixedLanIP
+	}
+	activeFixed, conflict := ensureFixedHotspotIP(rt.Iface, rt.IP, desired)
+	rt.FixedIP = activeFixed
+	rt.FixedIPConflict = conflict
+}
+
 // syncHotspotFiles updates /run/bixi-hotspot/{status.json,dnsmasq.leases} so dash.uc reads live Android hotspot
 // (including host-resolved stations & mDNS hostnames without needing container nl80211/hostapd).
 func (b *BridgeServer) syncHotspotFiles() (hotspotRuntime, []map[string]any, []map[string]any) {
 	rt := detectHotspotRuntime()
+	b.syncFixedHotspotIP(&rt)
 	stations, leases := parseAndroidHotspotClients(rt.Iface)
 	hsDir := filepath.Join(b.baseDir, "run", "hotspot")
 	_ = os.MkdirAll(hsDir, 0o755)
 
+	cfg := loadRuntimeConfig(b.baseDir)
 	statusObj := map[string]any{
-		"active":        rt.Active,
-		"iface":         emptyToNil(rt.Iface),
-		"ip":            emptyToNil(rt.IP),
-		"band":          emptyToNil(rt.Band),
-		"standard":      emptyToNil(rt.Standard),
-		"ssid":          emptyToNil(rt.SSID),
-		"security":      normalizeHotspotSecurity(rt.Security),
-		"hidden":        rt.Hidden,
-		"channel":       emptyToNil(rt.Channel),
-		"country":       emptyToNil(rt.Country),
-		"freq":          rt.Freq,
-		"width":         emptyToNil(rt.Width),
-		"clients":       stations,
-		"clients_count": len(stations),
+		"active":            rt.Active,
+		"iface":             emptyToNil(rt.Iface),
+		"ip":                emptyToNil(rt.IP),
+		"fixed_ip":          emptyToNil(rt.FixedIP),
+		"fixed_lan_ip":      cfg.FixedLanIP,
+		"fixed_ip_conflict": emptyToNil(rt.FixedIPConflict),
+		"band":              emptyToNil(rt.Band),
+		"standard":          emptyToNil(rt.Standard),
+		"ssid":              emptyToNil(rt.SSID),
+		"security":          normalizeHotspotSecurity(rt.Security),
+		"hidden":            rt.Hidden,
+		"channel":           emptyToNil(rt.Channel),
+		"country":           emptyToNil(rt.Country),
+		"freq":              rt.Freq,
+		"width":             emptyToNil(rt.Width),
+		"clients":           stations,
+		"clients_count":     len(stations),
 	}
 	_ = writeJSONAtomic(filepath.Join(hsDir, "status.json"), statusObj)
 
@@ -982,23 +1044,27 @@ func (b *BridgeServer) syncHotspotFiles() (hotspotRuntime, []map[string]any, []m
 
 func (b *BridgeServer) handleHotspotStatus() map[string]any {
 	rt, stations, leases := b.syncHotspotFiles()
+	cfg := loadRuntimeConfig(b.baseDir)
 	return map[string]any{
-		"ok":            true,
-		"active":        rt.Active,
-		"iface":         emptyToNil(rt.Iface),
-		"ip":            emptyToNil(rt.IP),
-		"band":          emptyToNil(rt.Band),
-		"standard":      emptyToNil(rt.Standard),
-		"ssid":          emptyToNil(rt.SSID),
-		"security":      normalizeHotspotSecurity(rt.Security),
-		"hidden":        rt.Hidden,
-		"channel":       emptyToNil(rt.Channel),
-		"country":       emptyToNil(rt.Country),
-		"freq":          rt.Freq,
-		"width":         emptyToNil(rt.Width),
-		"clients":       stations,
-		"clients_count": len(stations),
-		"leases":        leases,
+		"ok":                true,
+		"active":            rt.Active,
+		"iface":             emptyToNil(rt.Iface),
+		"ip":                emptyToNil(rt.IP),
+		"fixed_ip":          emptyToNil(rt.FixedIP),
+		"fixed_lan_ip":      cfg.FixedLanIP,
+		"fixed_ip_conflict": emptyToNil(rt.FixedIPConflict),
+		"band":              emptyToNil(rt.Band),
+		"standard":          emptyToNil(rt.Standard),
+		"ssid":              emptyToNil(rt.SSID),
+		"security":          normalizeHotspotSecurity(rt.Security),
+		"hidden":            rt.Hidden,
+		"channel":           emptyToNil(rt.Channel),
+		"country":           emptyToNil(rt.Country),
+		"freq":              rt.Freq,
+		"width":             emptyToNil(rt.Width),
+		"clients":           stations,
+		"clients_count":     len(stations),
+		"leases":            leases,
 	}
 }
 
@@ -1018,6 +1084,7 @@ func (b *BridgeServer) handleHotspotClients() map[string]any {
 
 func (b *BridgeServer) handleHotspotConfigGet() map[string]any {
 	rt := detectHotspotRuntime()
+	b.syncFixedHotspotIP(&rt)
 	stations, _ := parseAndroidHotspotClients(rt.Iface)
 	saved := readJSONMap(filepath.Join(b.stateDir(), "hotspot.json"))
 	ssid := rt.SSID
@@ -1040,28 +1107,86 @@ func (b *BridgeServer) handleHotspotConfigGet() map[string]any {
 		sec = "wpa2"
 	}
 	hasPass := sec != "open" && pass != ""
+	cfg := loadRuntimeConfig(b.baseDir)
+	lanURL := ""
+	dynURL := ""
+	if cfg.ListenLAN && rt.Active {
+		if rt.IP != "" {
+			dynURL = fmt.Sprintf("http://%s:%d", rt.IP, cfg.Port)
+		}
+		if rt.FixedIP != "" {
+			lanURL = fmt.Sprintf("http://%s:%d", rt.FixedIP, cfg.Port)
+		} else {
+			lanURL = dynURL
+		}
+	}
 	return map[string]any{
-		"ok":            true,
-		"active":        rt.Active,
-		"enabled":       rt.Active,
-		"iface":         emptyToNil(rt.Iface),
-		"ssid":          ssid,
-		"band":          band,
-		"standard":      nonEmpty(rt.Standard, "6"),
-		"security":      sec,
-		"hidden":        rt.Hidden,
-		"channel":       nonEmpty(rt.Channel, "auto"),
-		"freq":          rt.Freq,
-		"width":         emptyToNil(rt.Width),
-		"country":       nonEmpty(rt.Country, "CN"),
-		"txpower":       "auto",
-		"has_psk":       hasPass,
-		"has_password":  hasPass,
-		"passphrase":    pass,
-		"clients_count": len(stations),
-		"ap_ip":         emptyToNil(rt.IP),
-		"ip":            emptyToNil(rt.IP),
-		"listen_lan":    loadRuntimeConfig(b.baseDir).ListenLAN,
+		"ok":                true,
+		"active":            rt.Active,
+		"enabled":           rt.Active,
+		"iface":             emptyToNil(rt.Iface),
+		"ssid":              ssid,
+		"band":              band,
+		"standard":          nonEmpty(rt.Standard, "6"),
+		"security":          sec,
+		"hidden":            rt.Hidden,
+		"channel":           nonEmpty(rt.Channel, "auto"),
+		"freq":              rt.Freq,
+		"width":             emptyToNil(rt.Width),
+		"country":           nonEmpty(rt.Country, "CN"),
+		"txpower":           "auto",
+		"has_psk":           hasPass,
+		"has_password":      hasPass,
+		"passphrase":        pass,
+		"clients_count":     len(stations),
+		"ap_ip":             emptyToNil(rt.IP),
+		"ip":                emptyToNil(rt.IP),
+		"fixed_ip":          emptyToNil(rt.FixedIP),
+		"fixed_lan_ip":      cfg.FixedLanIP,
+		"fixed_ip_active":   rt.FixedIP != "",
+		"fixed_ip_conflict": emptyToNil(rt.FixedIPConflict),
+		"port":              cfg.Port,
+		"lan_url":           emptyToNil(lanURL),
+		"dynamic_lan_url":   emptyToNil(dynURL),
+		"listen_lan":        cfg.ListenLAN,
+	}
+}
+
+func (b *BridgeServer) handleHotspotFixedIpSet(raw any) map[string]any {
+	cleanIP, err := validateFixedLanIP(jsonStr(raw))
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}
+	}
+	cfg := loadRuntimeConfig(b.baseDir)
+	cfg.FixedLanIP = cleanIP
+	if err := saveRuntimeConfig(b.baseDir, cfg); err != nil {
+		return map[string]any{"ok": false, "error": "保存固定 IP 配置失败: " + err.Error()}
+	}
+	invalidateHotspotCache()
+	rt, _, _ := b.syncHotspotFiles()
+	// Defer uhttpd reload slightly so this HTTP/ubus response completes cleanly before rebinding listeners.
+	if b.onReload != nil {
+		cb := b.onReload
+		go func() {
+			time.Sleep(350 * time.Millisecond)
+			cb()
+		}()
+	}
+	lanURL := ""
+	if cfg.ListenLAN && rt.Active && rt.FixedIP != "" {
+		lanURL = fmt.Sprintf("http://%s:%d", rt.FixedIP, cfg.Port)
+	}
+	return map[string]any{
+		"ok":                true,
+		"fixed_lan_ip":      cfg.FixedLanIP,
+		"fixed_ip":          emptyToNil(rt.FixedIP),
+		"fixed_ip_active":   rt.FixedIP != "",
+		"fixed_ip_conflict": emptyToNil(rt.FixedIPConflict),
+		"port":              cfg.Port,
+		"lan_url":           emptyToNil(lanURL),
+		"active":            rt.Active,
+		"iface":             emptyToNil(rt.Iface),
+		"ip":                emptyToNil(rt.IP),
 	}
 }
 

@@ -24,6 +24,11 @@ ucode_wrap() {
             if (type(m) == "string" && match(m, /^\d{1,3}$/)) m = int(m);
             if (type(m) != "int" || (m != 0 && (m < 5 || m > 120))) exit(2);
             print(sprintf("%J", { action: "hotspot_idle_set", minutes: m }));
+        } else if (mode == "fixed_ip_set") {
+            let ip = obj.fixed_ip;
+            if (ip == null) ip = "";
+            if (type(ip) != "string" || length(ip) > 32) exit(2);
+            print(sprintf("%J", { action: "hotspot_fixed_ip_set", fixed_ip: ip }));
         } else exit(2);
     ' 2>/dev/null
 }
@@ -32,7 +37,7 @@ ucode_wrap() {
 
 case "${1:-}:${2:-}" in
     list:)
-        echo '{"get":{},"clients":{},"qr":{},"idle_get":{},"kick":{"mac":""},"set":{"enabled":"","ssid":"","password":"","band":"","standard":"","security":"","hidden":"","country":"","txpower":""},"idle_set":{"minutes":0}}'
+        echo '{"get":{},"clients":{},"qr":{},"idle_get":{},"kick":{"mac":""},"set":{"enabled":"","ssid":"","password":"","band":"","standard":"","security":"","hidden":"","country":"","txpower":""},"idle_set":{"minutes":0},"fixed_ip_set":{"fixed_ip":""}}'
         ;;
     call:get)
         exec "$BRIDGE" '{"action":"hotspot_config_get"}' 15000
@@ -49,6 +54,12 @@ case "${1:-}:${2:-}" in
     call:idle_set)
         input=$(cat 2>/dev/null)
         req=$(printf '%s' "$input" | ucode_wrap idle_set) || { echo '{"ok":false,"error":"idle_invalid"}'; exit 0; }
+        printf '%s' "$req" | "$BRIDGE" - 15000 || true
+        exit 0
+        ;;
+    call:fixed_ip_set)
+        input=$(cat 2>/dev/null)
+        req=$(printf '%s' "$input" | ucode_wrap fixed_ip_set) || { echo '{"ok":false,"error":"invalid_fixed_ip"}'; exit 0; }
         printf '%s' "$req" | "$BRIDGE" - 15000 || true
         exit 0
         ;;

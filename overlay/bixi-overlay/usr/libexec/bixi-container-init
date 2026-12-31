@@ -141,18 +141,28 @@ has_local_ipv4() {
 
 OWRT_PORT="${BIXI_OWRT_PORT:-80}"
 UHTTPD_LISTEN="-p 127.0.0.1:${OWRT_PORT}"
-if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] && [ -n "${BIXI_OWRT_LAN_IP:-}" ]; then
-    case "${BIXI_OWRT_LAN_IP}" in
+add_lan_listen() {
+    cand="$1"
+    [ -n "$cand" ] || return 0
+    case "$cand" in
         10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*)
-            if has_local_ipv4 "${BIXI_OWRT_LAN_IP}"; then
-                UHTTPD_LISTEN="$UHTTPD_LISTEN -p ${BIXI_OWRT_LAN_IP}:${OWRT_PORT}"
+            case " $UHTTPD_LISTEN " in
+                *" -p ${cand}:${OWRT_PORT} "*) return 0 ;;
+            esac
+            if has_local_ipv4 "$cand"; then
+                UHTTPD_LISTEN="$UHTTPD_LISTEN -p ${cand}:${OWRT_PORT}"
             fi
             ;;
     esac
-elif [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
-    if has_local_ipv4 "10.42.0.1"; then
-        UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:${OWRT_PORT}"
+}
+if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ]; then
+    add_lan_listen "${BIXI_OWRT_FIXED_IP:-}"
+    add_lan_listen "${BIXI_OWRT_LAN_IP:-}"
+    if [ -z "${BIXI_OWRT_FIXED_IP:-}" ] && [ -z "${BIXI_OWRT_LAN_IP:-}" ]; then
+        add_lan_listen "10.42.0.1"
     fi
+elif [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
+    add_lan_listen "10.42.0.1"
 fi
 
 # shellcheck disable=SC2086

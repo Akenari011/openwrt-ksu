@@ -194,6 +194,22 @@
     </div>
     <div class="row">
       <div>
+        <div>热点固定主机 IP</div>
+        <div class="sub">开启热点后 1 秒内自动绑定固定 /32 地址，管理地址与代理/SSH 地址不再随热点重启变化（留空关闭）</div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+          <button style="padding:3px 9px;font-size:11px;flex:none;" onclick="pickFixedIp('192.168.43.1')">192.168.43.1</button>
+          <button style="padding:3px 9px;font-size:11px;flex:none;" onclick="pickFixedIp('10.42.0.1')">10.42.0.1</button>
+          <button style="padding:3px 9px;font-size:11px;flex:none;" onclick="pickFixedIp('192.168.8.1')">192.168.8.1</button>
+          <button style="padding:3px 9px;font-size:11px;flex:none;" onclick="pickFixedIp('')">关闭</button>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <input type="text" id="inFixedIp" style="width:128px;text-align:center;" maxlength="15" placeholder="192.168.43.1">
+        <button id="btnSaveFixedIp" onclick="saveSettings('fixed_ip')">保存</button>
+      </div>
+    </div>
+    <div class="row">
+      <div>
         <div>HTTP 监听端口</div>
         <div class="sub">默认 8080（避开 Surfing / Clash 端口）</div>
       </div>
@@ -362,7 +378,19 @@ function applyState(st, fromWatcher) {
   document.getElementById('vDaemon').textContent = (st.daemon_running ? '在线 PID ' + st.daemon_pid : '离线') + (st.bridge_ready ? ' · Socket OK' : '');
   document.getElementById('vContainer').textContent = st.container_running ? ('运行中 PID ' + st.container_pid) : '未运行';
   document.getElementById('vLocalUrl').textContent = st.local_url || '—';
-  document.getElementById('vLanUrl').textContent = st.lan_url ? (st.lan_url + ' (' + st.hotspot_iface + ')') : (st.listen_lan ? '热点开启后自动绑定' : '已关闭');
+  let lanDesc = '已关闭';
+  if (st.listen_lan) {
+    if (st.fixed_lan_active && st.fixed_lan_url) {
+      lanDesc = st.fixed_lan_url + ' (固定 · ' + st.hotspot_iface + ')';
+    } else if (st.lan_url) {
+      lanDesc = st.lan_url + ' (' + st.hotspot_iface + (st.fixed_lan_conflict ? (' · 固定IP冲突') : '') + ')';
+    } else if (st.fixed_lan_ip) {
+      lanDesc = 'http://' + st.fixed_lan_ip + ':' + (st.port || 8080) + ' (开热点后秒绑)';
+    } else {
+      lanDesc = '热点开启后自动绑定';
+    }
+  }
+  document.getElementById('vLanUrl').textContent = lanDesc;
 
   if (!gSaving) {
     document.getElementById('swLan').checked = !!st.listen_lan;
@@ -370,6 +398,10 @@ function applyState(st, fromWatcher) {
     const inPort = document.getElementById('inPort');
     if (document.activeElement !== inPort) {
       inPort.value = st.port || 8080;
+    }
+    const inFixed = document.getElementById('inFixedIp');
+    if (inFixed && document.activeElement !== inFixed) {
+      inFixed.value = st.fixed_lan_ip || '';
     }
   }
 
@@ -419,7 +451,7 @@ function openHere() {
 }
 
 async function copyUrl() {
-  const url = (gState && (gState.local_url || gState.lan_url)) || 'http://127.0.0.1:8080';
+  const url = (gState && (gState.fixed_lan_url || gState.lan_url || gState.local_url)) || 'http://127.0.0.1:8080';
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       await navigator.clipboard.writeText(url);
@@ -467,11 +499,18 @@ async function runCtrl(op) {
   }
 }
 
+function pickFixedIp(ip) {
+  const el = document.getElementById('inFixedIp');
+  if (el) el.value = ip;
+  saveSettings('fixed_ip');
+}
+
 async function saveSettings(kind) {
   if (gSaving) return;
   const lan = document.getElementById('swLan').checked ? '1' : '0';
   const auto = document.getElementById('swAuto').checked ? '1' : '0';
   let port = (gState && gState.port) || 8080;
+  let fixedArg = '';
   if (kind === 'port') {
     const raw = String(document.getElementById('inPort').value || '').trim();
     const parsed = parseInt(raw, 10);
@@ -481,12 +520,24 @@ async function saveSettings(kind) {
     }
     port = parsed;
   }
+  if (kind === 'fixed_ip') {
+    const rawIp = String(document.getElementById('inFixedIp').value || '').trim();
+    if (rawIp === '') {
+      fixedArg = ' --fixed-ip off';
+    } else if (!/^(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})$/.test(rawIp)) {
+      toast('固定热点 IP 须为合法私网 IPv4（如 192.168.43.1），或留空关闭');
+      return;
+    } else {
+      fixedArg = ' --fixed-ip ' + rawIp;
+    }
+  }
   gSaving = true;
   document.getElementById('swLan').disabled = true;
   document.getElementById('swAuto').disabled = true;
   document.getElementById('btnSavePort').disabled = true;
+  document.getElementById('btnSaveFixedIp').disabled = true;
   try {
-    const r = await ksuExec(BIN + ' config-set --port ' + port + ' --listen-lan ' + lan + ' --auto-start ' + auto);
+    const r = await ksuExec(BIN + ' config-set --port ' + port + ' --listen-lan ' + lan + ' --auto-start ' + auto + fixedArg);
     if (r.errno !== 0) throw new Error(r.stderr || r.stdout);
     toast('配置已保存并应用');
     setTimeout(() => { gSaving = false; refreshStatus(); }, 700);
@@ -498,6 +549,7 @@ async function saveSettings(kind) {
     document.getElementById('swLan').disabled = false;
     document.getElementById('swAuto').disabled = false;
     document.getElementById('btnSavePort').disabled = false;
+    document.getElementById('btnSaveFixedIp').disabled = false;
   }
 }
 

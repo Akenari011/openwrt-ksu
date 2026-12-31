@@ -23,6 +23,7 @@ type BridgeServer struct {
 	sockIno             uint64
 	ln                  net.Listener
 	allowSelfUIDForTest bool
+	onReload            func()
 }
 
 func NewBridgeServer(baseDir string) *BridgeServer {
@@ -343,6 +344,8 @@ func (b *BridgeServer) dispatch(req map[string]any) map[string]any {
 		return b.handleHotspotIdleGet()
 	case "hotspot_idle_set":
 		return b.handleHotspotIdleSet(req["minutes"])
+	case "hotspot_fixed_ip_set":
+		return b.handleHotspotFixedIpSet(req["fixed_ip"])
 
 	// Mobile data / radio / modem
 	case "data_set":

@@ -10,6 +10,7 @@ var callKick = rpc.declare({ object: 'bixi-wifi', method: 'kick', nobatch: true,
 var callQr = rpc.declare({ object: 'bixi-wifi', method: 'qr', nobatch: true, expect: { '': {} } });
 var callIdleGet = rpc.declare({ object: 'bixi-wifi', method: 'idle_get', nobatch: true, expect: { '': {} } });
 var callIdleSet = rpc.declare({ object: 'bixi-wifi', method: 'idle_set', params: ['minutes'], nobatch: true, expect: { '': {} } });
+var callFixedIpSet = rpc.declare({ object: 'bixi-wifi', method: 'fixed_ip_set', params: ['fixed_ip'], nobatch: true, expect: { '': {} } });
 
 function fmtBytes(n) {
 	if (n == null || isNaN(Number(n)) || Number(n) < 0) return '--';
@@ -78,6 +79,9 @@ return view.extend({
 .bw-field label{font-size:.82rem;color:var(--text-muted,var(--text-light,#888))}
 .bw-field input,.bw-field select{width:100%;box-sizing:border-box;min-height:38px;border:1px solid var(--hairline,var(--border,#444));border-radius:var(--radius-base,.5rem);padding:6px 10px;background:var(--surface,var(--background,#18181c));color:var(--text,#eee)}
 .bw-pw{display:flex;gap:8px;align-items:center}.bw-pw input{flex:1}
+.bw-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.bw-chip{font-size:.74rem;padding:3px 9px;border-radius:99px;border:1px solid var(--hairline,var(--border,#444));background:transparent;color:var(--text-muted,#aaa);cursor:pointer}
+.bw-chip:hover{border-color:var(--accent,#3b82f6);color:var(--text,#fff)}
 .bw-toggle{display:flex;align-items:center;gap:9px;font-size:.88rem;margin:10px 0;cursor:pointer}
 .bw-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;align-items:center}
 .bw-badge{display:inline-block;padding:2px 9px;border-radius:99px;font-size:.76rem;font-weight:600}
@@ -111,6 +115,7 @@ return view.extend({
  </div>
  <div class="mud-r"><span class="mud-k">运行频率 / 国家码</span><span class="mud-v" id="bw-s-freq">--</span></div>
  <div class="mud-r"><span class="mud-k">当前代际标准 / 加密</span><span class="mud-v" id="bw-s-proto">--</span></div>
+ <div class="mud-r"><span class="mud-k">固定访问地址 / 动态网关</span><span class="mud-v bw-mono" id="bw-s-lanip">--</span></div>
 </section>
 
 <section class="mud-card" style="margin-top:16px">
@@ -123,6 +128,16 @@ return view.extend({
     <div class="bw-pw"><input id="bw-pass" type="password" maxlength="63" placeholder="留空保持当前密码" autocomplete="new-password"><button class="mud-btn" id="bw-eye" type="button">显示</button></div>
    </div>
    <label class="bw-toggle"><input type="checkbox" id="bw-hidden"> 隐藏网络名称（不广播 SSID）</label>
+   <div class="bw-field"><label for="bw-fixed-ip">热点固定主机 IP（不随热点重启变化）</label>
+    <div class="bw-pw"><input id="bw-fixed-ip" maxlength="15" placeholder="例如 192.168.43.1（留空关闭）" autocomplete="off"><button class="mud-btn" id="bw-fixed-save" type="button">应用 IP</button></div>
+    <div class="bw-chips">
+     <button class="bw-chip" type="button" data-fixed-ip="192.168.43.1">192.168.43.1</button>
+     <button class="bw-chip" type="button" data-fixed-ip="10.42.0.1">10.42.0.1</button>
+     <button class="bw-chip" type="button" data-fixed-ip="192.168.8.1">192.168.8.1</button>
+     <button class="bw-chip" type="button" data-fixed-ip="">关闭固定 IP</button>
+    </div>
+    <div class="bw-muted">纯宿主机 /32 别名，热点开启后 1 秒内自动挂载、不中断原厂 DHCP 与硬件 IPA 卸载；修改后立即生效且无需重启热点。</div>
+   </div>
   </div>
   <div>
    <div class="bw-field"><label for="bw-band">频段</label><select id="bw-band"><option value="bg">2.4 GHz（穿墙兼容）</option><option value="a">5 GHz（高速稳定）</option><option value="6ghz">6 GHz（Wi-Fi 6E/7 · 需 WPA3）</option></select></div>
@@ -180,6 +195,18 @@ return view.extend({
 			setText('s-clients', c.clients_count != null ? (c.clients_count + ' 台') : '--');
 			setText('s-freq', (c.freq ? (c.freq + ' MHz') : '--') + ' · ' + (c.country || '默认地区'));
 			setText('s-proto', (c.standard ? ('Wi-Fi ' + c.standard) : '自动协商') + ' · ' + (secNames[c.security] || c.security || '--') + (c.hidden ? ' · 隐藏 SSID' : ''));
+			var lanParts = [];
+			if (c.fixed_ip) {
+				lanParts.push('固定 http://' + c.fixed_ip + ':' + (c.port || 8080));
+			} else if (c.fixed_ip_conflict) {
+				lanParts.push('固定 IP 冲突：' + c.fixed_ip_conflict);
+			} else if (c.fixed_lan_ip) {
+				lanParts.push('固定 ' + c.fixed_lan_ip + (c.active ? '（待绑定）' : '（开热点生效）'));
+			} else {
+				lanParts.push('固定 IP 已关闭');
+			}
+			if (c.ip) lanParts.push('动态网关 ' + c.ip);
+			setText('s-lanip', lanParts.join(' · '));
 		}
 
 		function ensureOption(sel, value, label) {
@@ -202,6 +229,10 @@ return view.extend({
 			q('country').value = c.country || '';
 			q('pass').value = '';
 			q('pass').placeholder = c.has_password ? '留空保持当前密码' : '请输入 8-63 位密码';
+			var fixInput = q('fixed-ip');
+			if (fixInput && document.activeElement !== fixInput) {
+				fixInput.value = c.fixed_lan_ip || '';
+			}
 			syncBandRules();
 		}
 
@@ -342,6 +373,45 @@ return view.extend({
 				if (!self._disposed) M.toast('自动休眠设置失败：' + e.message, { type: 'error' });
 			}).finally(function() { idleSel.disabled = false; });
 		};
+
+		function submitFixedIp(rawVal) {
+			var val = String(rawVal == null ? '' : rawVal).trim();
+			var saveBtn = q('fixed-save'), inp = q('fixed-ip');
+			if (val !== '' && !/^(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2})$/.test(val)) {
+				M.toast('请输入合法私网 IPv4（如 192.168.43.1 或 10.42.0.1），或留空关闭', { type: 'error' });
+				return;
+			}
+			if (saveBtn) saveBtn.disabled = true;
+			callFixedIpSet(val).then(function(r) {
+				if (self._disposed) return;
+				if (r && r.ok) {
+					if (inp) inp.value = r.fixed_lan_ip || '';
+					paintStatus(Object.assign({}, lastCfg, r));
+					var msg = r.fixed_lan_ip
+						? ('固定热点 IP 已设为 ' + r.fixed_lan_ip + (r.fixed_ip_conflict ? ('（注意：' + r.fixed_ip_conflict + '）') : (r.active ? '，1 秒内已生效' : '，下次开启热点自动生效')))
+						: '已关闭固定热点 IP（仅使用系统动态网关）';
+					M.toast(msg, { type: r.fixed_ip_conflict ? 'warn' : 'success' });
+					q('msg').textContent = msg;
+				} else {
+					var err = (r && r.error) || '固定 IP 保存失败';
+					M.toast(err, { type: 'error' });
+					q('msg').textContent = '固定 IP 保存失败：' + err;
+				}
+			}).catch(function(e) {
+				if (!self._disposed) M.toast('固定 IP 请求失败：' + e.message, { type: 'error' });
+			}).finally(function() { if (saveBtn) saveBtn.disabled = false; });
+		}
+		var fixedSaveBtn = q('fixed-save');
+		if (fixedSaveBtn) fixedSaveBtn.onclick = function() {
+			submitFixedIp(q('fixed-ip') ? q('fixed-ip').value : '');
+		};
+		root.querySelectorAll('[data-fixed-ip]').forEach(function(btn) {
+			btn.onclick = function() {
+				var v = btn.getAttribute('data-fixed-ip') || '';
+				if (q('fixed-ip')) q('fixed-ip').value = v;
+				submitFixedIp(v);
+			};
+		});
 
 		function closeQrModal() { q('qr-modal').hidden = true; }
 		q('qr-close').onclick = closeQrModal;

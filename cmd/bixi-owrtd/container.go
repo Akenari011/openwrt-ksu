@@ -212,7 +212,7 @@ func runContainerInit(baseDir string, cmdArgs []string) error {
 		"BIXI_OWRT_BRIDGE_SOCK=/run/bixi-owrt/bridge.sock",
 		"BIXI_OWRT_ANDROID_HOST=1",
 	}
-	for _, k := range []string{"BIXI_OWRT_PORT", "BIXI_OWRT_LISTEN_LAN", "BIXI_OWRT_LAN_IP"} {
+	for _, k := range []string{"BIXI_OWRT_PORT", "BIXI_OWRT_LISTEN_LAN", "BIXI_OWRT_LAN_IP", "BIXI_OWRT_FIXED_IP"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
