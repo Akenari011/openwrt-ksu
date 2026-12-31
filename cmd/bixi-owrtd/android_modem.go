@@ -1854,10 +1854,11 @@ func invalidateModemCache() {
 	modemMu.Lock()
 	modemCache = nil
 	modemMu.Unlock()
-	qmiOpMu.Lock()
+	qmiCacheMu.Lock()
 	qmiLiveCache = map[int]qmiLiveCacheEntry{}
 	qmiIdentCache = map[int]qmiSimIdentCacheEntry{}
-	qmiOpMu.Unlock()
+	qmiUimCacheOK = false
+	qmiCacheMu.Unlock()
 }
 
 func (b *BridgeServer) handleDmailInfo(force bool) map[string]any {
@@ -3104,259 +3105,263 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 		}
 	}
 
-	qmiOpMu.Lock()
-	nas, err := openNasForSlot(slot)
-	if err != nil {
-		qmiOpMu.Unlock()
-		return map[string]any{"ok": false, "error": fmt.Sprintf("QRTR QMI NAS 连接失败: %v", err)}
-	}
-	defer func() {
-		nas.close()
-		qmiOpMu.Unlock()
+	earlyResp, applyErr := func() (map[string]any, error) {
+		qmiOpMu.Lock()
+		defer qmiOpMu.Unlock()
+
+		nas, err := openNasForSlot(slot)
+		if err != nil {
+			return map[string]any{"ok": false, "error": fmt.Sprintf("QRTR QMI NAS 连接失败: %v", err)}, nil
+		}
+		defer nas.close()
+
+		var applyErr error
+		switch k {
+		case "mode":
+			mAuto := ratModeAutoAll
+			mNo2G := ratModeUMTS | ratModeLTE | ratModeNR5G
+			m4G := ratModeLTEOnly
+			m5GLTE := ratModeNR5GLTE
+			m5GOnly := ratModeNROnly
+			nrBoth := nasNrModeBoth
+			nrSA := nasNrModeSAOnly
+			nrNSA := nasNrModeNSAOnly
+			savedMode := ""
+			switch strings.ToLower(v) {
+			case "auto", "5g", "134":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &mAuto, NRMode: &nrBoth})
+				savedMode = ""
+			case "auto_no2g", "no2g", "152":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &mNo2G, NRMode: &nrBoth})
+				savedMode = "auto_no2g"
+			case "4g", "lte":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m4G})
+				savedMode = "4g"
+			case "sa":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrSA})
+				savedMode = "sa"
+			case "nr_only", "5g_only", "nr_sa":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GOnly, NRMode: &nrSA})
+				savedMode = "nr_only"
+			case "nsa":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrNSA})
+				savedMode = "nsa"
+			default:
+				return map[string]any{"ok": false, "error": "不支持的网络模式: " + v}, nil
+			}
+			if applyErr == nil {
+				_ = b.saveBandLockEntry(slot, map[string]any{"mode": savedMode, "endc": ""})
+			}
+
+		case "endc":
+			curMode := ratModeAutoAll
+			if resp, perr := nas.call(&qmiMessage{ID: nasMsgGetSelPref}, 4*time.Second); perr == nil {
+				cur := parseQmiSelPrefs(resp)
+				if cur.HasMode && cur.ModePref != 0 {
+					curMode = cur.ModePref
+				}
+			}
+			nrBoth := nasNrModeBoth
+			nrSA := nasNrModeSAOnly
+			switch strings.ToLower(v) {
+			case "on", "1", "true":
+				targetMode := curMode | ratModeNR5G | ratModeLTE
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &targetMode, NRMode: &nrBoth})
+				if applyErr == nil {
+					patch := map[string]any{"endc": "on"}
+					// Avoid conflicting replay where saved mode="4g" or "nr_only" fights EN-DC on reboot
+					if prev := b.loadBandLockEntry(slot); jsonStr(prev["mode"]) == "4g" || jsonStr(prev["mode"]) == "nr_only" {
+						patch["mode"] = ""
+					}
+					_ = b.saveBandLockEntry(slot, patch)
+				}
+			case "off", "0", "false":
+				// Preserve existing 2G/3G/4G mode bits; if already on 4G-only, do NOT switch into 5G SA!
+				if (curMode & ratModeNR5G) == 0 {
+					applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &curMode})
+				} else {
+					applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &curMode, NRMode: &nrSA})
+				}
+				if applyErr == nil {
+					_ = b.saveBandLockEntry(slot, map[string]any{"endc": "off"})
+				}
+			default:
+				return map[string]any{"ok": false, "error": "endc 须为 on 或 off"}, nil
+			}
+
+		case "lte":
+			var bands []uint16
+			savedVal := ""
+			low := strings.ToLower(v)
+			if low == "" || low == "auto" || low == "default" || low == "all" {
+				bands = hwCaps.LTEBands
+				if len(bands) == 0 {
+					bands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
+				}
+			} else {
+				var perr error
+				bands, perr = parseBandsCSV(v)
+				if perr != nil || len(bands) == 0 {
+					return map[string]any{"ok": false, "error": "无效的 LTE 频段列表: " + v}, nil
+				}
+				savedVal = formatBandsCSV(bands)
+			}
+			// Always prefer 256-bit Extended LTE TLV 0x24 (with automatic sync to 0x15 & fallback on legacy modems)
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{
+				ExtLTE:     bandsToMaskWords(bands, 4),
+				PreferExtL: true,
+			})
+			if applyErr == nil {
+				_ = b.saveBandLockEntry(slot, map[string]any{"lte": savedVal})
+			}
+
+		case "nr", "nr_sa", "nr_nsa":
+			var bands []uint16
+			savedVal := ""
+			low := strings.ToLower(v)
+			if low == "" || low == "auto" || low == "default" || low == "all" {
+				bands = hwCaps.NRBands
+				if len(bands) == 0 {
+					bands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
+				}
+			} else {
+				var perr error
+				bands, perr = parseBandsCSV(v)
+				if perr != nil || len(bands) == 0 {
+					return map[string]any{"ok": false, "error": "无效的 NR 频段列表: " + v}, nil
+				}
+				savedVal = formatBandsCSV(bands)
+			}
+			mask := bandsToMaskWords(bands, 8)
+			switch k {
+			case "nr":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRAll: mask})
+				if applyErr == nil {
+					_ = b.saveBandLockEntry(slot, map[string]any{"nr": savedVal})
+				}
+			case "nr_sa":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRSA: mask})
+			case "nr_nsa":
+				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRNSA: mask})
+			}
+
+		case "cell":
+			low := strings.ToLower(v)
+			switch {
+			case low == "" || low == "auto" || low == "off" || low == "all":
+				err1 := clearQmiLteCellLock(nas)
+				err2 := clearQmiNrCellLock(nas)
+				if err1 != nil && err2 != nil {
+					applyErr = fmt.Errorf("LTE: %v; NR: %v", err1, err2)
+				} else if err1 != nil {
+					applyErr = err1
+				} else {
+					applyErr = err2
+				}
+			case low == "lte" || low == "off-lte":
+				applyErr = clearQmiLteCellLock(nas)
+			case low == "nr" || low == "off-nr":
+				applyErr = clearQmiNrCellLock(nas)
+			case strings.HasPrefix(low, "lte:"):
+				parts := strings.Split(strings.TrimPrefix(low, "lte:"), ",")
+				if len(parts) != 2 {
+					return map[string]any{"ok": false, "error": "LTE 锁小区格式须为 lte:EARFCN,PCI"}, nil
+				}
+				earfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+				pci, e2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+				if e1 != nil || e2 != nil || pci > 503 {
+					return map[string]any{"ok": false, "error": "LTE PCI 须为 0..503"}, nil
+				}
+				applyErr = setQmiLteCellLock(nas, uint32(earfcn), uint16(pci))
+			case strings.HasPrefix(low, "nr:"):
+				parts := strings.Split(strings.TrimPrefix(low, "nr:"), ",")
+				if len(parts) < 1 || len(parts) > 4 {
+					return map[string]any{"ok": false, "error": "NR 锁小区格式无效，请检查频点与 PCI"}, nil
+				}
+				arfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+				if e1 != nil || arfcn == 0 {
+					return map[string]any{"ok": false, "error": "无效的 NR ARFCN 频点"}, nil
+				}
+				bandInt, _ := nrArfcnToBandFreq(int(arfcn))
+				band := uint16(bandInt)
+				if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
+					bs := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(parts[3])), "n")
+					if parsed, err := strconv.ParseUint(bs, 10, 16); err == nil {
+						band = uint16(parsed)
+					}
+				}
+				scs := defaultNrScsForBand(int(band), uint32(arfcn))
+				if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+					if parsed, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 32); err == nil {
+						scs = uint32(parsed)
+					}
+				}
+				pciStr := ""
+				if len(parts) >= 2 {
+					pciStr = strings.TrimSpace(parts[1])
+				}
+				if pciStr == "" || pciStr == "any" || pciStr == "-" {
+					applyErr = setQmiNrCellLockARFCN(nas, uint32(arfcn), scs)
+				} else {
+					pci, e2 := strconv.ParseUint(pciStr, 10, 16)
+					if e2 != nil || pci > 1007 {
+						return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}, nil
+					}
+					if band == 0 {
+						return map[string]any{"ok": false, "error": "无法从该 ARFCN 自动识别 NR 频段，请在页面中手动选择频段后重试"}, nil
+					}
+					applyErr = setQmiNrCellLockPCI(nas, uint32(arfcn), uint16(pci), scs, band)
+				}
+			default:
+				return map[string]any{"ok": false, "error": "不支持的小区锁格式: " + v}, nil
+			}
+
+		case "reset":
+			mAuto := ratModeAutoAll
+			nrBoth := nasNrModeBoth
+			lteBands := hwCaps.LTEBands
+			if len(lteBands) == 0 {
+				lteBands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
+			}
+			nrBands := hwCaps.NRBands
+			if len(nrBands) == 0 {
+				nrBands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
+			}
+			upd := qmiSelUpdate{
+				ModePref:   &mAuto,
+				ExtLTE:     bandsToMaskWords(lteBands, 4),
+				NRAll:      bandsToMaskWords(nrBands, 8),
+				NRMode:     &nrBoth,
+				PreferExtL: true,
+			}
+			if hwCaps.LegacyMask != 0 {
+				lm := hwCaps.LegacyMask
+				upd.BandPref = &lm
+			}
+			applyErr = applyQmiSelUpdate(nas, upd)
+			var cellErrs []string
+			if e1 := clearQmiLteCellLock(nas); e1 != nil && !isQmiNoEffect(e1) {
+				cellErrs = append(cellErrs, "LTE解锁: "+e1.Error())
+			}
+			if e2 := clearQmiNrCellLock(nas); e2 != nil && !isQmiNoEffect(e2) {
+				cellErrs = append(cellErrs, "NR解锁: "+e2.Error())
+			}
+			if applyErr == nil {
+				_ = b.saveBandLockEntry(slot, map[string]any{"mode": "", "endc": "", "lte": "", "nr": ""})
+				if len(cellErrs) > 0 {
+					applyErr = fmt.Errorf("频段已重置，但小区解锁返回错误: %s", strings.Join(cellErrs, "; "))
+				}
+			}
+
+		default:
+			return map[string]any{"ok": false, "error": "不支持的锁频类型: " + k}, nil
+		}
+		return nil, applyErr
 	}()
 
-	var applyErr error
-	switch k {
-	case "mode":
-		mAuto := ratModeAutoAll
-		mNo2G := ratModeUMTS | ratModeLTE | ratModeNR5G
-		m4G := ratModeLTEOnly
-		m5GLTE := ratModeNR5GLTE
-		m5GOnly := ratModeNROnly
-		nrBoth := nasNrModeBoth
-		nrSA := nasNrModeSAOnly
-		nrNSA := nasNrModeNSAOnly
-		savedMode := ""
-		switch strings.ToLower(v) {
-		case "auto", "5g", "134":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &mAuto, NRMode: &nrBoth})
-			savedMode = ""
-		case "auto_no2g", "no2g", "152":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &mNo2G, NRMode: &nrBoth})
-			savedMode = "auto_no2g"
-		case "4g", "lte":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m4G})
-			savedMode = "4g"
-		case "sa":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrSA})
-			savedMode = "sa"
-		case "nr_only", "5g_only", "nr_sa":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GOnly, NRMode: &nrSA})
-			savedMode = "nr_only"
-		case "nsa":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrNSA})
-			savedMode = "nsa"
-		default:
-			return map[string]any{"ok": false, "error": "不支持的网络模式: " + v}
-		}
-		if applyErr == nil {
-			_ = b.saveBandLockEntry(slot, map[string]any{"mode": savedMode, "endc": ""})
-		}
-
-	case "endc":
-		curMode := ratModeAutoAll
-		if resp, perr := nas.call(&qmiMessage{ID: nasMsgGetSelPref}, 4*time.Second); perr == nil {
-			cur := parseQmiSelPrefs(resp)
-			if cur.HasMode && cur.ModePref != 0 {
-				curMode = cur.ModePref
-			}
-		}
-		nrBoth := nasNrModeBoth
-		nrSA := nasNrModeSAOnly
-		switch strings.ToLower(v) {
-		case "on", "1", "true":
-			targetMode := curMode | ratModeNR5G | ratModeLTE
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &targetMode, NRMode: &nrBoth})
-			if applyErr == nil {
-				patch := map[string]any{"endc": "on"}
-				// Avoid conflicting replay where saved mode="4g" or "nr_only" fights EN-DC on reboot
-				if prev := b.loadBandLockEntry(slot); jsonStr(prev["mode"]) == "4g" || jsonStr(prev["mode"]) == "nr_only" {
-					patch["mode"] = ""
-				}
-				_ = b.saveBandLockEntry(slot, patch)
-			}
-		case "off", "0", "false":
-			// Preserve existing 2G/3G/4G mode bits; if already on 4G-only, do NOT switch into 5G SA!
-			if (curMode & ratModeNR5G) == 0 {
-				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &curMode})
-			} else {
-				applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &curMode, NRMode: &nrSA})
-			}
-			if applyErr == nil {
-				_ = b.saveBandLockEntry(slot, map[string]any{"endc": "off"})
-			}
-		default:
-			return map[string]any{"ok": false, "error": "endc 须为 on 或 off"}
-		}
-
-	case "lte":
-		var bands []uint16
-		savedVal := ""
-		low := strings.ToLower(v)
-		if low == "" || low == "auto" || low == "default" || low == "all" {
-			bands = hwCaps.LTEBands
-			if len(bands) == 0 {
-				bands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
-			}
-		} else {
-			var perr error
-			bands, perr = parseBandsCSV(v)
-			if perr != nil || len(bands) == 0 {
-				return map[string]any{"ok": false, "error": "无效的 LTE 频段列表: " + v}
-			}
-			savedVal = formatBandsCSV(bands)
-		}
-		// Always prefer 256-bit Extended LTE TLV 0x24 (with automatic sync to 0x15 & fallback on legacy modems)
-		applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{
-			ExtLTE:     bandsToMaskWords(bands, 4),
-			PreferExtL: true,
-		})
-		if applyErr == nil {
-			_ = b.saveBandLockEntry(slot, map[string]any{"lte": savedVal})
-		}
-
-	case "nr", "nr_sa", "nr_nsa":
-		var bands []uint16
-		savedVal := ""
-		low := strings.ToLower(v)
-		if low == "" || low == "auto" || low == "default" || low == "all" {
-			bands = hwCaps.NRBands
-			if len(bands) == 0 {
-				bands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
-			}
-		} else {
-			var perr error
-			bands, perr = parseBandsCSV(v)
-			if perr != nil || len(bands) == 0 {
-				return map[string]any{"ok": false, "error": "无效的 NR 频段列表: " + v}
-			}
-			savedVal = formatBandsCSV(bands)
-		}
-		mask := bandsToMaskWords(bands, 8)
-		switch k {
-		case "nr":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRAll: mask})
-			if applyErr == nil {
-				_ = b.saveBandLockEntry(slot, map[string]any{"nr": savedVal})
-			}
-		case "nr_sa":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRSA: mask})
-		case "nr_nsa":
-			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRNSA: mask})
-		}
-
-	case "cell":
-		low := strings.ToLower(v)
-		switch {
-		case low == "" || low == "auto" || low == "off" || low == "all":
-			err1 := clearQmiLteCellLock(nas)
-			err2 := clearQmiNrCellLock(nas)
-			if err1 != nil && err2 != nil {
-				applyErr = fmt.Errorf("LTE: %v; NR: %v", err1, err2)
-			} else if err1 != nil {
-				applyErr = err1
-			} else {
-				applyErr = err2
-			}
-		case low == "lte" || low == "off-lte":
-			applyErr = clearQmiLteCellLock(nas)
-		case low == "nr" || low == "off-nr":
-			applyErr = clearQmiNrCellLock(nas)
-		case strings.HasPrefix(low, "lte:"):
-			parts := strings.Split(strings.TrimPrefix(low, "lte:"), ",")
-			if len(parts) != 2 {
-				return map[string]any{"ok": false, "error": "LTE 锁小区格式须为 lte:EARFCN,PCI"}
-			}
-			earfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
-			pci, e2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
-			if e1 != nil || e2 != nil || pci > 503 {
-				return map[string]any{"ok": false, "error": "LTE PCI 须为 0..503"}
-			}
-			applyErr = setQmiLteCellLock(nas, uint32(earfcn), uint16(pci))
-		case strings.HasPrefix(low, "nr:"):
-			parts := strings.Split(strings.TrimPrefix(low, "nr:"), ",")
-			if len(parts) < 1 || len(parts) > 4 {
-				return map[string]any{"ok": false, "error": "NR 锁小区格式无效，请检查频点与 PCI"}
-			}
-			arfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
-			if e1 != nil || arfcn == 0 {
-				return map[string]any{"ok": false, "error": "无效的 NR ARFCN 频点"}
-			}
-			bandInt, _ := nrArfcnToBandFreq(int(arfcn))
-			band := uint16(bandInt)
-			if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
-				bs := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(parts[3])), "n")
-				if parsed, err := strconv.ParseUint(bs, 10, 16); err == nil {
-					band = uint16(parsed)
-				}
-			}
-			scs := defaultNrScsForBand(int(band), uint32(arfcn))
-			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
-				if parsed, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 32); err == nil {
-					scs = uint32(parsed)
-				}
-			}
-			pciStr := ""
-			if len(parts) >= 2 {
-				pciStr = strings.TrimSpace(parts[1])
-			}
-			if pciStr == "" || pciStr == "any" || pciStr == "-" {
-				applyErr = setQmiNrCellLockARFCN(nas, uint32(arfcn), scs)
-			} else {
-				pci, e2 := strconv.ParseUint(pciStr, 10, 16)
-				if e2 != nil || pci > 1007 {
-					return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}
-				}
-				if band == 0 {
-					return map[string]any{"ok": false, "error": "无法从该 ARFCN 自动识别 NR 频段，请在页面中手动选择频段后重试"}
-				}
-				applyErr = setQmiNrCellLockPCI(nas, uint32(arfcn), uint16(pci), scs, band)
-			}
-		default:
-			return map[string]any{"ok": false, "error": "不支持的小区锁格式: " + v}
-		}
-
-	case "reset":
-		mAuto := ratModeAutoAll
-		nrBoth := nasNrModeBoth
-		lteBands := hwCaps.LTEBands
-		if len(lteBands) == 0 {
-			lteBands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
-		}
-		nrBands := hwCaps.NRBands
-		if len(nrBands) == 0 {
-			nrBands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
-		}
-		upd := qmiSelUpdate{
-			ModePref:   &mAuto,
-			ExtLTE:     bandsToMaskWords(lteBands, 4),
-			NRAll:      bandsToMaskWords(nrBands, 8),
-			NRMode:     &nrBoth,
-			PreferExtL: true,
-		}
-		if hwCaps.LegacyMask != 0 {
-			lm := hwCaps.LegacyMask
-			upd.BandPref = &lm
-		}
-		applyErr = applyQmiSelUpdate(nas, upd)
-		var cellErrs []string
-		if e1 := clearQmiLteCellLock(nas); e1 != nil && !isQmiNoEffect(e1) {
-			cellErrs = append(cellErrs, "LTE解锁: "+e1.Error())
-		}
-		if e2 := clearQmiNrCellLock(nas); e2 != nil && !isQmiNoEffect(e2) {
-			cellErrs = append(cellErrs, "NR解锁: "+e2.Error())
-		}
-		if applyErr == nil {
-			_ = b.saveBandLockEntry(slot, map[string]any{"mode": "", "endc": "", "lte": "", "nr": ""})
-			if len(cellErrs) > 0 {
-				applyErr = fmt.Errorf("频段已重置，但小区解锁返回错误: %s", strings.Join(cellErrs, "; "))
-			}
-		}
-
-	default:
-		return map[string]any{"ok": false, "error": "不支持的锁频类型: " + k}
+	if earlyResp != nil {
+		return earlyResp
 	}
-
 	if applyErr != nil {
 		return map[string]any{"ok": false, "error": applyErr.Error()}
 	}

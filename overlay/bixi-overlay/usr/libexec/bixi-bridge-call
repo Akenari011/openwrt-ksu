@@ -6,6 +6,7 @@
 
 import * as fs from 'fs';
 import * as socket from 'socket';
+import * as uloop from 'uloop';
 
 const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
 const MAX_RESP_BYTES = 524288;
@@ -30,17 +31,11 @@ try {
 let timeout_ms = ARGV[1] ? int(ARGV[1]) : 25000;
 if (!timeout_ms || timeout_ms < 500) timeout_ms = 25000;
 
-let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, timeout_ms);
+let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, min(timeout_ms, 2000));
 if (!peer) {
     print('{"ok":false,"error":"bridge socket unavailable"}\n');
     exit(1);
 }
-
-try {
-    let tv = [int(timeout_ms / 1000), (timeout_ms % 1000) * 1000];
-    peer.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv);
-    peer.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv);
-} catch (e) {}
 
 let wire = sprintf('%J\n', parsed_req);
 if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
@@ -50,17 +45,48 @@ if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
 }
 
 let buf = '';
-while (length(buf) < MAX_RESP_BYTES) {
-    let chunk = peer.recv(16384);
-    if (chunk == null || !length(chunk)) break;
+let timed_out = false;
+let reader = null;
+let timer = null;
+
+uloop.init();
+function stop_wait() {
+    if (timer) { timer.cancel(); timer = null; }
+    if (reader) { reader.delete(); reader = null; }
+    uloop.end();
+}
+timer = uloop.timer(timeout_ms, () => {
+    timed_out = true;
+    stop_wait();
+});
+reader = uloop.handle(peer, () => {
+    let chunk = peer.recv(16384, socket.MSG_DONTWAIT);
+    if (chunk == null || !length(chunk)) {
+        stop_wait();
+        return;
+    }
     buf += chunk;
+    if (length(buf) >= MAX_RESP_BYTES) {
+        stop_wait();
+        return;
+    }
     let nl = index(buf, '\n');
     if (nl >= 0) {
         buf = substr(buf, 0, nl);
-        break;
+        stop_wait();
     }
+}, uloop.ULOOP_READ);
+if (reader) {
+    uloop.run();
+} else {
+    stop_wait();
 }
 peer.close();
+
+if (timed_out) {
+    print('{"ok":false,"error":"bridge request timed out"}\n');
+    exit(1);
+}
 
 buf = trim(buf);
 if (!length(buf)) {

@@ -92,16 +92,18 @@ const (
 )
 
 var (
-	qmiOpMu        sync.Mutex
-	qmiCapsCache   = map[int]qmiBandCapsCacheEntry{}
-	qmiCapsTTL     = 5 * time.Minute
-	qmiIMEICache   [2]string
-	qmiIMEILoaded  bool
-	qmiIMEIMu      sync.Mutex
-	qmiIdentCache  = map[int]qmiSimIdentCacheEntry{}
-	qmiIdentTTL    = 5 * time.Minute
-	qmiLiveCache   = map[int]qmiLiveCacheEntry{}
-	qmiLiveTTL     = 1200 * time.Millisecond
+	qmiOpMu         sync.Mutex
+	qmiCacheMu      sync.Mutex
+	qmiCapsCache    = map[int]qmiBandCapsCacheEntry{}
+	qmiCapsTTL      = 5 * time.Minute
+	qmiIMEICache    [2]string
+	qmiIMEILoaded   bool
+	qmiIMEIMu       sync.Mutex
+	qmiIdentCache   = map[int]qmiSimIdentCacheEntry{}
+	qmiIdentTTL     = 5 * time.Minute
+	qmiIdentMissTTL = 60 * time.Second
+	qmiLiveCache    = map[int]qmiLiveCacheEntry{}
+	qmiLiveTTL      = 1200 * time.Millisecond
 )
 
 type qmiBandCapsCacheEntry struct {
@@ -666,15 +668,22 @@ func queryQmiIMEIs() ([2]string, error) {
 }
 
 func queryQmiBandCaps(slot int) (qmiBandCaps, error) {
-	qmiOpMu.Lock()
+	qmiCacheMu.Lock()
 	if e, ok := qmiCapsCache[slot]; ok && time.Since(e.at) < qmiCapsTTL {
-		qmiOpMu.Unlock()
+		qmiCacheMu.Unlock()
 		return e.caps, nil
 	}
-	qmiOpMu.Unlock()
+	qmiCacheMu.Unlock()
 
 	qmiOpMu.Lock()
 	defer qmiOpMu.Unlock()
+
+	qmiCacheMu.Lock()
+	if e, ok := qmiCapsCache[slot]; ok && time.Since(e.at) < qmiCapsTTL {
+		qmiCacheMu.Unlock()
+		return e.caps, nil
+	}
+	qmiCacheMu.Unlock()
 
 	dms, err := openQmiClient(qmiServiceDMS, 2*time.Second)
 	if err != nil {
@@ -719,7 +728,9 @@ func queryQmiBandCaps(slot int) (qmiBandCaps, error) {
 	}
 	sort.Slice(caps.NRBands, func(i, j int) bool { return caps.NRBands[i] < caps.NRBands[j] })
 
+	qmiCacheMu.Lock()
 	qmiCapsCache[slot] = qmiBandCapsCacheEntry{at: time.Now(), caps: caps}
+	qmiCacheMu.Unlock()
 	return caps, nil
 }
 
@@ -1311,15 +1322,34 @@ func uimReadTransparent(uim *qmiClient, sessionType uint8, fileSpec []byte) []by
 }
 
 func queryQmiSimIdent(slot int) qmiSimIdent {
-	qmiOpMu.Lock()
-	if e, ok := qmiIdentCache[slot]; ok && time.Since(e.at) < qmiIdentTTL {
-		qmiOpMu.Unlock()
-		return e.ident
+	qmiCacheMu.Lock()
+	if e, ok := qmiIdentCache[slot]; ok {
+		ttl := qmiIdentTTL
+		if e.ident.ICCID == "" && e.ident.IMSI == "" && e.ident.MSISDN == "" {
+			ttl = qmiIdentMissTTL
+		}
+		if time.Since(e.at) < ttl {
+			qmiCacheMu.Unlock()
+			return e.ident
+		}
 	}
-	qmiOpMu.Unlock()
+	qmiCacheMu.Unlock()
 
 	qmiOpMu.Lock()
 	defer qmiOpMu.Unlock()
+
+	qmiCacheMu.Lock()
+	if e, ok := qmiIdentCache[slot]; ok {
+		ttl := qmiIdentTTL
+		if e.ident.ICCID == "" && e.ident.IMSI == "" && e.ident.MSISDN == "" {
+			ttl = qmiIdentMissTTL
+		}
+		if time.Since(e.at) < ttl {
+			qmiCacheMu.Unlock()
+			return e.ident
+		}
+	}
+	qmiCacheMu.Unlock()
 
 	var ident qmiSimIdent
 	session := uint8(0x00)
@@ -1364,9 +1394,9 @@ func queryQmiSimIdent(slot int) qmiSimIdent {
 		dms.close()
 	}
 
-	if ident.ICCID != "" || ident.IMSI != "" || ident.MSISDN != "" {
-		qmiIdentCache[slot] = qmiSimIdentCacheEntry{at: time.Now(), ident: ident}
-	}
+	qmiCacheMu.Lock()
+	qmiIdentCache[slot] = qmiSimIdentCacheEntry{at: time.Now(), ident: ident}
+	qmiCacheMu.Unlock()
 	return ident
 }
 
@@ -2375,17 +2405,26 @@ func buildEffectiveQmiCarriers(st *qmiLiveStatus) {
 }
 
 func queryQmiLiveStatus(slot int, force bool) *qmiLiveStatus {
-	qmiOpMu.Lock()
 	if !force {
+		qmiCacheMu.Lock()
 		if e, ok := qmiLiveCache[slot]; ok && e.snap != nil && time.Since(e.at) < qmiLiveTTL {
-			qmiOpMu.Unlock()
+			qmiCacheMu.Unlock()
 			return e.snap
 		}
+		qmiCacheMu.Unlock()
 	}
-	qmiOpMu.Unlock()
 
 	qmiOpMu.Lock()
 	defer qmiOpMu.Unlock()
+
+	if !force {
+		qmiCacheMu.Lock()
+		if e, ok := qmiLiveCache[slot]; ok && e.snap != nil && time.Since(e.at) < qmiLiveTTL {
+			qmiCacheMu.Unlock()
+			return e.snap
+		}
+		qmiCacheMu.Unlock()
+	}
 
 	nas, err := openNasForSlot(slot)
 	if err != nil {
@@ -2426,7 +2465,9 @@ func queryQmiLiveStatus(slot int, force bool) *qmiLiveStatus {
 	}
 
 	buildEffectiveQmiCarriers(st)
+	qmiCacheMu.Lock()
 	qmiLiveCache[slot] = qmiLiveCacheEntry{at: time.Now(), snap: st}
+	qmiCacheMu.Unlock()
 	return st
 }
 

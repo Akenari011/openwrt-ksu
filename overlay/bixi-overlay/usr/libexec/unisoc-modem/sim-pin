@@ -4,6 +4,7 @@
 
 import * as fs from 'fs';
 import * as socket from 'socket';
+import * as uloop from 'uloop';
 
 function whole(s, re) { let m = match(s, re); return m && m[0] === '' + s ? m : null; }
 
@@ -21,29 +22,35 @@ if (!(args.slot in ['0', '1', 0, 1])) {
 }
 const slot = +args.slot;
 
+let uloop_inited = false;
 function call_bridge(payload, timeout_ms) {
     let ms = timeout_ms || 15000;
-    let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, ms);
+    let peer = socket.connect({ path: BRIDGE_SOCK }, null, null, min(ms, 2000));
     if (!peer) return null;
-    try {
-        let tv = [int(ms / 1000), (ms % 1000) * 1000];
-        peer.setopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, tv);
-        peer.setopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, tv);
-    } catch (e) {}
     let wire = sprintf('%J\n', payload);
     if (peer.send(wire, socket.MSG_NOSIGNAL) != length(wire)) {
         peer.close();
         return null;
     }
-    let buf = '';
-    while (length(buf) < MAX_RESP_BYTES) {
-        let chunk = peer.recv(16384);
-        if (chunk == null || !length(chunk)) break;
-        buf += chunk;
-        let nl = index(buf, '\n');
-        if (nl >= 0) { buf = substr(buf, 0, nl); break; }
+    if (!uloop_inited) { uloop.init(); uloop_inited = true; }
+    let buf = '', timed_out = false, reader = null, timer = null;
+    function stop_wait() {
+        if (timer) { timer.cancel(); timer = null; }
+        if (reader) { reader.delete(); reader = null; }
+        uloop.end();
     }
+    timer = uloop.timer(ms, () => { timed_out = true; stop_wait(); });
+    reader = uloop.handle(peer, () => {
+        let chunk = peer.recv(16384, socket.MSG_DONTWAIT);
+        if (chunk == null || !length(chunk)) { stop_wait(); return; }
+        buf += chunk;
+        if (length(buf) >= MAX_RESP_BYTES) { stop_wait(); return; }
+        let nl = index(buf, '\n');
+        if (nl >= 0) { buf = substr(buf, 0, nl); stop_wait(); }
+    }, uloop.ULOOP_READ);
+    if (reader) uloop.run(); else stop_wait();
     peer.close();
+    if (timed_out) return null;
     try { return json(trim(buf)); } catch (e) { return null; }
 }
 

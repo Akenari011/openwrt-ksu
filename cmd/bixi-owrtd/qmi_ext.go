@@ -74,7 +74,9 @@ var (
 )
 
 func invalidateQmiUimStatusCache() {
+	qmiCacheMu.Lock()
 	qmiUimCacheOK = false
+	qmiCacheMu.Unlock()
 }
 
 func parseQmiUimCardStatus(resp *qmiMessage) [2]qmiUimSlotStatus {
@@ -216,20 +218,22 @@ func queryQmiUimCardStatus() ([2]qmiUimSlotStatus, error) {
 		return [2]qmiUimSlotStatus{}, err
 	}
 	st := parseQmiUimCardStatus(resp)
+	qmiCacheMu.Lock()
 	qmiUimCache = st
 	qmiUimCacheAt = time.Now()
 	qmiUimCacheOK = true
+	qmiCacheMu.Unlock()
 	return st, nil
 }
 
 func queryQmiUimCardStatusCached(ttl time.Duration) ([2]qmiUimSlotStatus, bool) {
-	qmiOpMu.Lock()
+	qmiCacheMu.Lock()
 	if qmiUimCacheOK && time.Since(qmiUimCacheAt) < ttl {
 		st := qmiUimCache
-		qmiOpMu.Unlock()
+		qmiCacheMu.Unlock()
 		return st, true
 	}
-	qmiOpMu.Unlock()
+	qmiCacheMu.Unlock()
 	st, err := queryQmiUimCardStatus()
 	if err != nil {
 		return [2]qmiUimSlotStatus{}, false
@@ -248,9 +252,11 @@ func resolveUimSessionLocked(uim *qmiClient, slot int) uint8 {
 	if slot >= 0 && slot < 2 {
 		if resp, err := uim.call(&qmiMessage{ID: uimMsgGetCardStatus}, 2*time.Second); err == nil {
 			st := parseQmiUimCardStatus(resp)
+			qmiCacheMu.Lock()
 			qmiUimCache = st
 			qmiUimCacheAt = time.Now()
 			qmiUimCacheOK = true
+			qmiCacheMu.Unlock()
 			if st[slot].HasSession {
 				return st[slot].SessionType
 			}

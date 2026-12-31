@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.0.0-r10
+- **彻底修复解锁小区/切换频段锁后整机无小区、显示 `无应答 / bridge request timed out` 的致命死锁**：
+  - **根因**：`handleLockSet` 在持有不可重入互斥锁 `qmiOpMu` 时（`defer` 释放前）调用了 `invalidateModemCache()`，而 `invalidateModemCache()` 内部再次获取 `qmiOpMu.Lock()`，触发 100% 必现的 Go 自死锁（包括手动锁频/解锁小区和开机自动重放频段锁），永久堵死后续所有 `qmi_status` / `lock_get` / `lock_set` 请求。
+  - **架构级根治**：将内存缓存锁 `qmiCacheMu` 与硬件 QMI 事务锁 `qmiOpMu` 彻底解耦（`invalidateModemCache` 与所有缓存读取绝不再获取 `qmiOpMu`），并将 `handleLockSet` 的 `qmiOpMu` 临界区收敛至调用 `invalidateModemCache()` 之前；所有 QMI 缓存查询（`queryQmiLiveStatus` / `queryQmiBandCaps` / `queryQmiSimIdent`）补充双检锁及空结果 60s 短缓存；新增并发死锁回归单测 `TestInvalidateModemCacheNeverDeadlocksUnderQmiOpMu`。
+- **彻底修复 `bixi-bridge-call` / `bixi-sms` / `sim-pin` / `apn` 客户端超时失效导致僵尸进程堆积**：
+  - 将 OpenWrt ucode 上可能被忽略的阻塞 `SO_RCVTIMEO` 替换为与 `bixi-modemd` 一致的 `uloop.timer` + 非阻塞 `ULOOP_READ` 事件循环，确保任意异常下均严格按时返回超时错误并退出。
+
 ## v1.0.0-r9
 - **彻底修复真机实测四大故障（制式误判 / 网速恒 0 / 短信串卡 / 热点主机名）**：
   - **严格 3GPP 制式铁律**：彻底修复纯 4G LTE B3 驻网时因基带 `0x00AC` 残留缓存或孤立 RSRP 被误判为 5G/5G-A 的问题；明确区分 `5G-A`（仅纯 SA 多载波 NR-CA 或 SA `NR_ADVANCED`）、`5G SA`、`5G NSA`（LTE 锚点 + 实激活 NR SCG）、`4G+`、`4G`，彻底消除不合 3GPP 标准的「5G-A NSA」文案，同时严格保留真 NSA 检测绝不一刀切；补全 `n41`/`n28` 重叠 ARFCN 频段优先匹配与全量 LTE 频段表。

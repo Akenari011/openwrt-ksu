@@ -1108,6 +1108,37 @@ func TestEuiccFakeIPAndNAT64Guard(t *testing.T) {
 	}
 }
 
+func TestInvalidateModemCacheNeverDeadlocksUnderQmiOpMu(t *testing.T) {
+	qmiCacheMu.Lock()
+	qmiLiveCache[0] = qmiLiveCacheEntry{at: time.Now(), snap: &qmiLiveStatus{OK: true}}
+	qmiIdentCache[0] = qmiSimIdentCacheEntry{at: time.Now(), ident: qmiSimIdent{ICCID: "898601"}}
+	qmiUimCacheOK = true
+	qmiCacheMu.Unlock()
+
+	qmiOpMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		invalidateModemCache()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		qmiOpMu.Unlock()
+		t.Fatal("invalidateModemCache deadlocked while qmiOpMu was held")
+	}
+	qmiOpMu.Unlock()
+
+	qmiCacheMu.Lock()
+	liveLen := len(qmiLiveCache)
+	identLen := len(qmiIdentCache)
+	uimOK := qmiUimCacheOK
+	qmiCacheMu.Unlock()
+	if liveLen != 0 || identLen != 0 || uimOK {
+		t.Fatalf("expected all QMI caches invalidated, got live=%d ident=%d uimOK=%v", liveLen, identLen, uimOK)
+	}
+}
+
 func minInt(a, b int) int {
 	if a < b {
 		return a
